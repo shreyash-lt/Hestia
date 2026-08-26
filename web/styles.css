@@ -215,8 +215,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
   background: color-mix(in srgb, var(--role) 14%, transparent);
   border: 1px solid color-mix(in srgb, var(--role) 35%, transparent);
 }
-/* A delegate speaks on someone's behalf: hollow, dashed, quieter. */
-.msg.actor-delegate .avatar { background: transparent; border-style: dashed; opacity: .8; }
+/* A ember speaks on someone's behalf: hollow, dashed, quieter. */
+.msg.actor-ember .avatar { background: transparent; border-style: dashed; opacity: .8; }
 /* A human is a real person in the room: solid, warm. */
 .msg.actor-human .avatar { background: var(--role); color: var(--hearth-ink); border-color: var(--role); }
 
@@ -229,7 +229,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   padding: 1px 6px; border-radius: 999px;
   border: 1px solid var(--border); color: var(--text-faint);
 }
-.tag.delegate { border-style: dashed; border-color: color-mix(in srgb, var(--role) 40%, transparent); color: var(--role); }
+.tag.ember { border-style: dashed; border-color: color-mix(in srgb, var(--role) 40%, transparent); color: var(--role); }
 .tag.human    { background: color-mix(in srgb, var(--hearth) 16%, transparent); border-color: transparent; color: var(--hearth); }
 .tag.to       { color: var(--text-dim); border-color: var(--border); }
 .tag.kind     { opacity: .85; }
@@ -252,7 +252,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   margin: 2px 0 0; font-family: var(--mono); font-size: 13px; line-height: 1.55;
   white-space: pre-wrap; overflow-wrap: anywhere;
 }
-.msg.actor-delegate .body { font-style: italic; color: color-mix(in srgb, var(--text) 88%, var(--text-dim)); }
+.msg.actor-ember .body { font-style: italic; color: color-mix(in srgb, var(--text) 88%, var(--text-dim)); }
 
 /* human messages read like a real person speaking in the room */
 .msg.actor-human {

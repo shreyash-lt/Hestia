@@ -75,7 +75,7 @@ func (tm *team) join(ctx context.Context, role, name string) *daemon.Daemon {
 	}
 	tm.t.Setenv("HESTIA_HOME", home)
 
-	cfg := &config.Config{HubURL: tm.url, AuthToken: tm.token, Name: name, DefaultRole: role, DelegateMode: "echo"}
+	cfg := &config.Config{HubURL: tm.url, AuthToken: tm.token, Name: name, DefaultRole: role, EmberMode: "echo"}
 	d := daemon.New(tm.client(name, role), cfg, tm.session.ID, role, distill.NewRunner("echo", "", "", role))
 	go func() { _ = d.Run(ctx) }()
 
@@ -103,7 +103,7 @@ func (tm *team) chat(ctx context.Context) []chatfmt.Message {
 	return msgs
 }
 
-// replyTo returns the delegate reply to a message, or nil if there is none yet.
+// replyTo returns the ember reply to a message, or nil if there is none yet.
 func (tm *team) replyTo(ctx context.Context, id string) *chatfmt.Message {
 	for _, m := range tm.chat(ctx) {
 		if m.Re == id {
@@ -125,55 +125,55 @@ func waitFor(t *testing.T, limit time.Duration, what string, cond func() bool) {
 	t.Fatalf("timed out after %s waiting for %s", limit, what)
 }
 
-// M2: a question addressed to a role is answered by that role's delegate.
-func TestQuestionGetsDelegateAnswer(t *testing.T) {
+// M2: a question addressed to a role is answered by that role's ember.
+func TestQuestionGetsEmberAnswer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	tm := newTeam(t)
-	tm.join(ctx, "be", "shreyash")
+	tm.join(ctx, "backend", "shreyash")
 
-	q := tm.post(ctx, hub.PostMessage{From: "fe", To: "be", Type: chatfmt.TypeQuestion, Body: "what is the /users contract?"})
+	q := tm.post(ctx, hub.PostMessage{From: "frontend", To: "backend", Type: chatfmt.TypeQuestion, Body: "what is the /users contract?"})
 
 	var answer *chatfmt.Message
-	waitFor(t, 10*time.Second, "the be delegate to answer", func() bool {
+	waitFor(t, 10*time.Second, "the be ember to answer", func() bool {
 		answer = tm.replyTo(ctx, q.ID)
 		return answer != nil
 	})
-	if answer.From != "be-delegate" {
-		t.Errorf("answer came from %q, want be-delegate", answer.From)
+	if answer.From != "backend-ember" {
+		t.Errorf("answer came from %q, want backend-ember", answer.From)
 	}
-	if answer.To != "fe" {
+	if answer.To != "frontend" {
 		t.Errorf("answer addressed to %q, want fe (back to the asker)", answer.To)
 	}
 	if answer.Type != chatfmt.TypeAnswer {
 		t.Errorf("answer type = %q, want answer", answer.Type)
 	}
-	if !strings.Contains(answer.Body, "[echo from be]") || !strings.Contains(answer.Body, "/users contract") {
+	if !strings.Contains(answer.Body, "[echo from backend]") || !strings.Contains(answer.Body, "/users contract") {
 		t.Errorf("echo answer = %q, want it to quote the question", answer.Body)
 	}
 }
 
-// The failure mode that would sink the system: delegates answering each other
-// forever. An answer, a broadcast and another delegate's message must all be
+// The failure mode that would sink the system: embers answering each other
+// forever. An answer, a broadcast and another ember's message must all be
 // inert.
-func TestNoDelegateEchoLoop(t *testing.T) {
+func TestNoEmberEchoLoop(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	tm := newTeam(t)
-	tm.join(ctx, "be", "shreyash")
-	tm.join(ctx, "fe", "priya")
+	tm.join(ctx, "backend", "shreyash")
+	tm.join(ctx, "frontend", "priya")
 
-	q := tm.post(ctx, hub.PostMessage{From: "fe", To: "be", Type: chatfmt.TypeQuestion, Body: "contract?"})
-	waitFor(t, 10*time.Second, "the be delegate to answer", func() bool { return tm.replyTo(ctx, q.ID) != nil })
+	q := tm.post(ctx, hub.PostMessage{From: "frontend", To: "backend", Type: chatfmt.TypeQuestion, Body: "contract?"})
+	waitFor(t, 10*time.Second, "the be ember to answer", func() bool { return tm.replyTo(ctx, q.ID) != nil })
 
 	// The answer is addressed to fe, whose daemon is live. If answers
-	// triggered turns, the two delegates would now ping-pong.
+	// triggered turns, the two embers would now ping-pong.
 	inert := []hub.PostMessage{
 		{From: "qa", To: "all", Type: chatfmt.TypeQuestion, Body: "how is everyone doing?"},
-		{From: "qa-delegate", To: "be", Type: chatfmt.TypeQuestion, Body: "delegate to delegate"},
-		{From: "qa", To: "be", Type: chatfmt.TypeNotice, Body: "just a notice"},
+		{From: "qa-ember", To: "backend", Type: chatfmt.TypeQuestion, Body: "ember to ember"},
+		{From: "qa", To: "backend", Type: chatfmt.TypeNotice, Body: "just a notice"},
 	}
 	for _, m := range inert {
 		tm.post(ctx, m)
@@ -184,11 +184,11 @@ func TestNoDelegateEchoLoop(t *testing.T) {
 	for _, m := range tm.chat(ctx) {
 		counts[m.From]++
 	}
-	if counts["be-delegate"] != 1 {
-		t.Errorf("be-delegate posted %d times, want exactly 1:\n%s", counts["be-delegate"], dump(tm.chat(ctx)))
+	if counts["backend-ember"] != 1 {
+		t.Errorf("backend-ember posted %d times, want exactly 1:\n%s", counts["backend-ember"], dump(tm.chat(ctx)))
 	}
-	if counts["fe-delegate"] != 0 {
-		t.Errorf("fe-delegate posted %d times, want 0 — it answered an answer:\n%s", counts["fe-delegate"], dump(tm.chat(ctx)))
+	if counts["frontend-ember"] != 0 {
+		t.Errorf("frontend-ember posted %d times, want 0 — it answered an answer:\n%s", counts["frontend-ember"], dump(tm.chat(ctx)))
 	}
 }
 
@@ -201,13 +201,13 @@ func TestCatchUpAfterJoin(t *testing.T) {
 	tm := newTeam(t)
 	// Someone must already be in the room, otherwise the joiner starts its
 	// cursor at the end of the chat and treats the backlog as history.
-	tm.join(ctx, "fe", "priya")
-	q := tm.post(ctx, hub.PostMessage{From: "fe", To: "be", Type: chatfmt.TypeQuestion, Body: "asked while be was away"})
+	tm.join(ctx, "frontend", "priya")
+	q := tm.post(ctx, hub.PostMessage{From: "frontend", To: "backend", Type: chatfmt.TypeQuestion, Body: "asked while be was away"})
 
-	tm.join(ctx, "be", "shreyash")
+	tm.join(ctx, "backend", "shreyash")
 
 	var answer *chatfmt.Message
-	waitFor(t, 10*time.Second, "the be delegate to catch up", func() bool {
+	waitFor(t, 10*time.Second, "the be ember to catch up", func() bool {
 		answer = tm.replyTo(ctx, q.ID)
 		return answer != nil
 	})
@@ -233,17 +233,17 @@ func TestDigestFlow(t *testing.T) {
 	defer cancel()
 
 	tm := newTeam(t)
-	c := tm.client("shreyash", "be")
-	tm.post(ctx, hub.PostMessage{From: "fe", To: "be", Type: chatfmt.TypeNeedsRealSession, Body: "only the real BE session can confirm the retry count"})
+	c := tm.client("shreyash", "backend")
+	tm.post(ctx, hub.PostMessage{From: "frontend", To: "backend", Type: chatfmt.TypeNeedsRealSession, Body: "only the real BE session can confirm the retry count"})
 
-	d, err := c.Digest(ctx, tm.session.ID, "be", "be", "", 15, true)
+	d, err := c.Digest(ctx, tm.session.ID, "backend", "backend", "", 15, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d.Pending != 1 || !strings.Contains(d.Markdown, "retry count") {
 		t.Fatalf("digest = %+v", d)
 	}
-	d2, err := c.Digest(ctx, tm.session.ID, "be", "be", "", 15, true)
+	d2, err := c.Digest(ctx, tm.session.ID, "backend", "backend", "", 15, true)
 	if err != nil {
 		t.Fatal(err)
 	}

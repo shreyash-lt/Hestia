@@ -10,8 +10,8 @@ func msgs() []Message {
 	t0 := time.Date(2026, 8, 25, 10, 41, 2, 0, time.UTC)
 	return []Message{
 		{Time: t0, ID: FormatID(1), From: "human-shreyash", To: "all", Type: TypeHuman, Body: "kickoff"},
-		{Time: t0.Add(time.Minute), ID: FormatID(2), From: "fe", To: "be", Type: TypeQuestion, Body: "what is the /users contract?"},
-		{Time: t0.Add(2 * time.Minute), ID: FormatID(3), From: "be-delegate", To: "fe", Type: TypeAnswer, Re: FormatID(2),
+		{Time: t0.Add(time.Minute), ID: FormatID(2), From: "frontend", To: "backend", Type: TypeQuestion, Body: "what is the /users contract?"},
+		{Time: t0.Add(2 * time.Minute), ID: FormatID(3), From: "backend-ember", To: "frontend", Type: TypeAnswer, Re: FormatID(2),
 			Body: "Cursor paginated:\n\n{ items: User[], next_cursor: string | null }\n\n---\n\nBreaking change landed today."},
 		{Time: t0.Add(3 * time.Minute), ID: FormatID(4), From: "qa", To: "all", Type: TypeNotice, Body: ""},
 	}
@@ -43,28 +43,42 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
-// A body containing a bare "---" line must not split the block in two.
-func TestSeparatorInBodyIsEscaped(t *testing.T) {
-	var b strings.Builder
-	m := Message{Time: time.Now().UTC().Truncate(time.Second), ID: FormatID(7), From: "be", To: "all", Type: TypeChat,
-		Body: "before\n---\nafter\n\\---\nliteral escape"}
-	if err := Append(&b, m); err != nil {
-		t.Fatal(err)
+// JSON Lines needs no escaping: a body containing the old block separator,
+// newlines, quotes, backslashes or unicode round-trips untouched. The previous
+// format had to escape separator-looking lines, which was a real corruption
+// source for markdown bodies.
+func TestAwkwardBodiesRoundTripUnescaped(t *testing.T) {
+	bodies := []string{
+		"before\n---\nafter",
+		`a "quoted" string with \backslashes\ and {"json": "inside"}`,
+		"unicode: ✓ 🔥 — em-dash",
+		"trailing spaces   \n\ttabs\there",
 	}
-	got, err := Parse(strings.NewReader(b.String()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 {
-		t.Fatalf("got %d messages, want 1:\n%s", len(got), b.String())
-	}
-	if got[0].Body != m.Body {
-		t.Errorf("body = %q, want %q", got[0].Body, m.Body)
+	for _, body := range bodies {
+		m := Message{Time: time.Now().UTC().Truncate(time.Second), ID: FormatID(7),
+			From: "backend", To: "all", Type: TypeChat, Body: body}
+		var b strings.Builder
+		if err := Append(&b, m); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(strings.TrimSpace(b.String()), "\n") != 0 {
+			t.Errorf("one message must be exactly one line, got:\n%s", b.String())
+		}
+		got, err := Parse(strings.NewReader(b.String()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("body %q parsed into %d messages", body, len(got))
+		}
+		if got[0].Body != body {
+			t.Errorf("body = %q, want %q", got[0].Body, body)
+		}
 	}
 }
 
 func TestParseSkipsGarbage(t *testing.T) {
-	raw := "not a header at all\n---\n" + msgs()[0].Render() + "[bad] [header]\n"
+	raw := "not json at all\n{\"id\":\"\",\"body\":\"no id\"}\n" + msgs()[0].Render() + "{broken\n"
 	got, err := Parse(strings.NewReader(raw))
 	if err != nil {
 		t.Fatal(err)
@@ -101,7 +115,7 @@ func TestIDs(t *testing.T) {
 }
 
 func TestNames(t *testing.T) {
-	if !IsDelegate(DelegateName("be")) || IsDelegate(HumanName("shreyash")) || IsDelegate("be") {
-		t.Error("delegate name detection is wrong")
+	if !IsEmber(EmberName("backend")) || IsEmber(HumanName("shreyash")) || IsEmber("backend") {
+		t.Error("ember name detection is wrong")
 	}
 }

@@ -46,6 +46,7 @@ type syncFixture struct {
 	cfg        *config.Config
 	session    hub.Session
 	transcript string
+	projectDir string
 }
 
 func newSyncFixture(t *testing.T) *syncFixture {
@@ -63,7 +64,7 @@ func newSyncFixture(t *testing.T) *syncFixture {
 
 	cfg := &config.Config{
 		HubURL: ts.URL, AuthToken: store.Config().AuthToken,
-		Name: "shreyash", DefaultRole: "be", DelegateMode: "claude",
+		Name: "shreyash", DefaultRole: "backend", EmberMode: "claude",
 	}
 	client, err := hubclient.New(cfg)
 	if err != nil {
@@ -111,7 +112,14 @@ func writeTranscript(t *testing.T, turns int) string {
 }
 
 func (f *syncFixture) syncer(runner *fakeRunner) *Syncer {
-	return &Syncer{Config: f.cfg, Client: f.client, Runner: runner}
+	return &Syncer{
+		Config:     f.cfg,
+		Client:     f.client,
+		Runner:     runner,
+		Session:    f.session.ID,
+		Role:       "backend",
+		ProjectDir: f.projectDir,
+	}
 }
 
 func (f *syncFixture) input() HookInput {
@@ -123,7 +131,7 @@ func TestSyncUpdatesRoleFileAndPostsNotice(t *testing.T) {
 	f := newSyncFixture(t)
 	runner := &fakeRunner{replies: []string{
 		"- `/users` now returns `{items, next_cursor}` — breaking change\n- old `page` parameter removed",
-		"# BE — role context\n## Current interfaces\nGET /users -> {items, next_cursor}\n",
+		`{"scope":"team","kind":"contract","subject":"GET /users","body":"returns {items, next_cursor}"}`,
 	}}
 
 	res, err := f.syncer(runner).Run(context.Background(), f.input())
@@ -137,12 +145,18 @@ func TestSyncUpdatesRoleFileAndPostsNotice(t *testing.T) {
 		t.Error("no notice was posted; teammates would never learn about the change")
 	}
 
-	body, err := f.client.Role(context.Background(), f.session.ID, "be")
+	entries, err := f.client.ContextEntries(context.Background(), f.session.ID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(body, "next_cursor") {
-		t.Errorf("role file on the hub = %q", body)
+	found := false
+	for _, e := range entries {
+		if strings.Contains(e.Body, "next_cursor") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the contract never reached the shared memory: %+v", entries)
 	}
 
 	msgs, err := f.client.Chat(context.Background(), f.session.ID, "")
@@ -152,7 +166,7 @@ func TestSyncUpdatesRoleFileAndPostsNotice(t *testing.T) {
 	if len(msgs) != 1 {
 		t.Fatalf("posted %d messages, want exactly 1", len(msgs))
 	}
-	if msgs[0].Type != chatfmt.TypeNotice || !strings.HasPrefix(msgs[0].Body, "BE: ") {
+	if msgs[0].Type != chatfmt.TypeNotice || !strings.HasPrefix(msgs[0].Body, "BACKEND: ") {
 		t.Errorf("notice = %+v", msgs[0])
 	}
 	if !strings.Contains(msgs[0].Body, "+1 more") {
@@ -167,7 +181,7 @@ func TestSyncUpdatesRoleFileAndPostsNotice(t *testing.T) {
 // M6: running twice must be a no-op the second time (high-water mark works).
 func TestSyncIsIdempotent(t *testing.T) {
 	f := newSyncFixture(t)
-	first := &fakeRunner{replies: []string{"- `/users` is now cursor paginated", "# BE — role context\n## Current interfaces\ncursor\n"}}
+	first := &fakeRunner{replies: []string{"- `/users` is now cursor paginated", `{"scope":"team","kind":"contract","subject":"GET /users","body":"cursor paginated"}`}}
 	if _, err := f.syncer(first).Run(context.Background(), f.input()); err != nil {
 		t.Fatal(err)
 	}
@@ -248,6 +262,7 @@ func writeTinyTranscript(t *testing.T) string {
 // no hestia session configured it must cost effectively nothing.
 func TestSyncExitsFastWithoutActiveSession(t *testing.T) {
 	t.Setenv("HESTIA_HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "some-unbound-session")
 
 	start := time.Now()
 	res, err := Sync(context.Background(), strings.NewReader(`{"session_id":"x","transcript_path":"/nope","cwd":"/tmp"}`))
@@ -255,16 +270,16 @@ func TestSyncExitsFastWithoutActiveSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Skipped != "no active hestia session" {
-		t.Errorf("skipped with %q", res.Skipped)
+	if !strings.Contains(res.Skipped, "not bound") {
+		t.Errorf("skipped with %q, want the binding guard", res.Skipped)
 	}
 	if elapsed > 100*time.Millisecond {
 		t.Errorf("took %s with no session configured; the hook must exit in well under 100ms", elapsed)
 	}
 }
 
-// A delegate turn spawning `claude -p` must not trigger a sync, which would
-// spawn another delegate turn, forever.
+// A ember turn spawning `claude -p` must not trigger a sync, which would
+// spawn another ember turn, forever.
 func TestSyncRefusesToRecurse(t *testing.T) {
 	t.Setenv("HESTIA_HOME", t.TempDir())
 	t.Setenv("HESTIA_INTERNAL", "1")
@@ -297,7 +312,7 @@ func TestHeadline(t *testing.T) {
 // must not be told about it.
 func TestSyncIgnoresSessionsFromAnotherProject(t *testing.T) {
 	f := newSyncFixture(t)
-	f.cfg.ProjectDir = t.TempDir() // the repo we joined from
+	f.projectDir = t.TempDir() // the repo we bound from
 
 	elsewhere := t.TempDir() // an unrelated repo, same machine
 	input := f.input()
@@ -309,14 +324,14 @@ func TestSyncIgnoresSessionsFromAnotherProject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the hook must never fail the outer session: %v", err)
 	}
-	if !strings.Contains(res.Skipped, "outside the joined project") {
+	if !strings.Contains(res.Skipped, "outside the bound project") {
 		t.Errorf("skipped with %q, want the project guard", res.Skipped)
 	}
 	if len(runner.prompts) != 0 {
 		t.Errorf("%d model call(s) made for unrelated work", len(runner.prompts))
 	}
 
-	body, err := f.client.Role(context.Background(), f.session.ID, "be")
+	body, err := f.client.Role(context.Background(), f.session.ID, "backend")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,12 +348,12 @@ func TestSyncIgnoresSessionsFromAnotherProject(t *testing.T) {
 
 	// And the same delta from inside the project DOES sync — proving the guard
 	// is scoping, not just switching syncing off.
-	inside := filepath.Join(f.cfg.ProjectDir, "internal", "handlers")
+	inside := filepath.Join(f.projectDir, "internal", "handlers")
 	if err := os.MkdirAll(inside, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	input.CWD = inside
-	ok := &fakeRunner{replies: []string{"- `/users` is now cursor paginated", "# BE — role context\n## Current interfaces\ncursor\n"}}
+	ok := &fakeRunner{replies: []string{"- `/users` is now cursor paginated", `{"scope":"team","kind":"contract","subject":"GET /users","body":"cursor paginated"}`}}
 	res, err = f.syncer(ok).Run(context.Background(), input)
 	if err != nil {
 		t.Fatal(err)
@@ -348,5 +363,84 @@ func TestSyncIgnoresSessionsFromAnotherProject(t *testing.T) {
 	}
 	if !res.Notified {
 		t.Error("work inside the project should reach the team")
+	}
+}
+
+// The feature: several Claude Code sessions can work as the SAME role at once
+// and all contribute to that role's context.
+//
+// This is only safe because facts are appended. A read-modify-write of a role
+// document would let the second session's write land on a copy the first had
+// already changed, and one of them would vanish.
+func TestSeveralSessionsShareOneRole(t *testing.T) {
+	f := newSyncFixture(t)
+	ctx := context.Background()
+
+	// Three backend sessions, each learning a different part of the system.
+	work := []struct{ session, subject, body string }{
+		{"cs-1", "auth middleware", "validates the bearer token before every handler"},
+		{"cs-2", "retry policy", "three attempts with exponential backoff"},
+		{"cs-3", "db pool", "max 20 connections, 5s acquire timeout"},
+	}
+	for _, w := range work {
+		runner := runnerFnNew(func(string) (string, error) {
+			return `{"scope":"role","kind":"contract","subject":"` + w.subject + `","body":"` + w.body + `"}`, nil
+		})
+		s := &Syncer{
+			Config: f.cfg, Client: f.client, Runner: runner,
+			Session: f.session.ID, Role: "backend", ClaudeSession: w.session,
+		}
+		if _, role, err := s.recordFacts(ctx, "- changed the "+w.subject+" interface"); err != nil || role == 0 {
+			t.Fatalf("%s contributed nothing: role=%d err=%v", w.session, role, err)
+		}
+	}
+
+	entries, err := f.client.RoleEntries(ctx, f.session.ID, "backend", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("backend context holds %d facts from 3 sessions, want 3 — one clobbered another: %+v", len(entries), entries)
+	}
+	bySubject := map[string]string{}
+	authors := map[string]bool{}
+	for _, e := range entries {
+		bySubject[e.Subject] = e.Body
+		authors[e.Author] = true
+		if e.Role != "backend" {
+			t.Errorf("fact attributed to %q, want backend", e.Role)
+		}
+	}
+	for _, w := range work {
+		if bySubject[w.subject] != w.body {
+			t.Errorf("%q is missing or wrong: %q", w.subject, bySubject[w.subject])
+		}
+	}
+	// Each fact remembers which session contributed it, since the role alone
+	// no longer identifies where it came from.
+	if len(authors) != 3 {
+		t.Errorf("facts came from %d distinct sessions, want 3: %v", len(authors), authors)
+	}
+
+	// And a fourth session correcting an earlier one supersedes rather than
+	// duplicating — the same projection that bounds the shared memory.
+	corrector := runnerFnNew(func(string) (string, error) {
+		return `{"scope":"role","kind":"contract","subject":"retry policy","body":"five attempts, jittered backoff"}`, nil
+	})
+	s := &Syncer{
+		Config: f.cfg, Client: f.client, Runner: corrector,
+		Session: f.session.ID, Role: "backend", ClaudeSession: "cs-4",
+	}
+	if _, role, err := s.recordFacts(ctx, "- changed the retry policy interface"); err != nil || role == 0 {
+		t.Fatalf("the correction was not recorded: %v", err)
+	}
+	entries, _ = f.client.RoleEntries(ctx, f.session.ID, "backend", false)
+	if len(entries) != 3 {
+		t.Fatalf("after a correction the context holds %d facts, want 3", len(entries))
+	}
+	for _, e := range entries {
+		if e.Subject == "retry policy" && !strings.Contains(e.Body, "five attempts") {
+			t.Errorf("the correction did not win: %q", e.Body)
+		}
 	}
 }

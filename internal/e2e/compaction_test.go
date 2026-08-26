@@ -65,7 +65,7 @@ func TestCompactionFoldsChatIntoContext(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	cfg := &config.Config{HubURL: ts.URL, AuthToken: store.Config().AuthToken, Name: "shreyash", DefaultRole: "be", DelegateMode: "claude"}
+	cfg := &config.Config{HubURL: ts.URL, AuthToken: store.Config().AuthToken, Name: "shreyash", DefaultRole: "backend", EmberMode: "claude"}
 	client, err := hubclient.New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -76,16 +76,17 @@ func TestCompactionFoldsChatIntoContext(t *testing.T) {
 	}
 
 	t.Setenv("HESTIA_HOME", t.TempDir())
-	runner := &scriptedRunner{reply: "# checkout-feature — shared context\n\n## Agreed contracts\nGET /users -> {items, next_cursor}\n"}
-	d := daemon.New(client, cfg, sess.ID, "be", runner)
+	// The compaction pass now emits context ENTRIES, not a rewritten document.
+	runner := &scriptedRunner{reply: `{"kind":"contract","subject":"GET /users","body":"returns {items, next_cursor}"}`}
+	d := daemon.New(client, cfg, sess.ID, "backend", runner)
 	go func() { _ = d.Run(ctx) }()
-	waitFor(t, 5*time.Second, "the be daemon to connect", func() bool { return srv.Online(sess.ID, "be") })
+	waitFor(t, 5*time.Second, "the backend daemon to connect", func() bool { return srv.Online(sess.ID, "backend") })
 
-	// Fill the chat past the threshold. These are notices, so no delegate turn
+	// Fill the chat past the threshold. These are notices, so no ember turn
 	// is triggered and the only model call in this test is the compaction pass.
 	for i := 0; i < threshold+1; i++ {
 		if _, err := client.Post(ctx, sess.ID, hub.PostMessage{
-			From: "fe", To: "all", Type: chatfmt.TypeNotice, Body: "progress update",
+			From: "frontend", To: "all", Type: chatfmt.TypeNotice, Body: "progress update",
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -98,18 +99,27 @@ func TestCompactionFoldsChatIntoContext(t *testing.T) {
 	// the claimer actually distilled are archived, so anything posted during
 	// the pass stays live for the next round. Wait for the archive to appear
 	// rather than for a particular live count.
-	archivePath := filepath.Join(dataDir, "sessions", sess.ID, "chat.archive.md")
+	archivePath := filepath.Join(dataDir, "sessions", sess.ID, "chat.archive.jsonl")
 	waitFor(t, 30*time.Second, "the folded messages to be archived", func() bool {
 		info, err := os.Stat(archivePath)
 		return err == nil && info.Size() > 0
 	})
 
-	got, err := client.Context(ctx, sess.ID)
+	entries, err := client.ContextEntries(ctx, sess.ID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(got, "Agreed contracts") {
-		t.Errorf("context.md was not replaced with the compacted version:\n%s", got)
+	if len(entries) == 0 {
+		t.Fatal("compaction folded nothing into the shared memory")
+	}
+	found := false
+	for _, e := range entries {
+		if strings.Contains(e.Body, "next_cursor") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the compacted facts are missing from the shared memory: %+v", entries)
 	}
 	if prompt := runner.seen()[0]; !strings.Contains(prompt, "checkout-feature") || !strings.Contains(prompt, "progress update") {
 		t.Error("the compaction prompt did not carry the session name and the messages being folded")
@@ -157,7 +167,7 @@ func TestCompactionFoldsChatIntoContext(t *testing.T) {
 	}
 
 	// The session keeps working afterwards, with ids continuing upward.
-	after, err := client.Post(ctx, sess.ID, hub.PostMessage{From: "fe", To: "all", Type: chatfmt.TypeChat, Body: "still here"})
+	after, err := client.Post(ctx, sess.ID, hub.PostMessage{From: "frontend", To: "all", Type: chatfmt.TypeChat, Body: "still here"})
 	if err != nil {
 		t.Fatal(err)
 	}

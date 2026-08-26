@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
@@ -48,9 +49,9 @@ type tool struct {
 var registry = []tool{
 	{
 		name:        "ask_team",
-		description: "Ask a teammate's delegate (be/fe/qa) a question and wait for its answer. Synchronous: returns the reply, or a queued notice if the delegate is offline or slow. Make the question self-contained — the delegate cannot see your session.",
+		description: "Ask a teammate's ember (backend/frontend/qa) a question and wait for its answer. Synchronous: returns the reply, or a queued notice if the ember is offline or slow. Make the question self-contained — the ember cannot see your session.",
 		schema: json.RawMessage(`{"type":"object","properties":{` +
-			`"role":{"type":"string","enum":["be","fe","qa"],"description":"Teammate role to ask"},` +
+			`"role":{"type":"string","enum":["backend","frontend","qa"],"description":"Teammate role to ask"},` +
 			`"question":{"type":"string","description":"The question, with enough context to answer it"},` +
 			`"timeout_s":{"type":"number","description":"Seconds to wait for an answer (default 120)"}},` +
 			`"required":["role","question"]}`),
@@ -61,7 +62,7 @@ var registry = []tool{
 		description: "Post a short notice to the team chat: a contract change, a heads-up, a status line. Fire-and-forget.",
 		schema: json.RawMessage(`{"type":"object","properties":{` +
 			`"summary":{"type":"string","description":"One or two sentences, teammate-facing"},` +
-			`"to":{"type":"string","enum":["all","be","fe","qa"],"description":"Audience (default all)"}},` +
+			`"to":{"type":"string","enum":["all","backend","frontend","qa"],"description":"Audience (default all)"}},` +
 			`"required":["summary"]}`),
 		run: runNotifyTeam,
 	},
@@ -89,6 +90,15 @@ var registry = []tool{
 			`"full":{"type":"boolean","description":"Return the full content instead of the summary"}},` +
 			`"required":["name"]}`),
 		run: runReadArtifact,
+	},
+	{
+		name:        "bind",
+		description: "Join THIS Claude Code session to a hestia team session, as a role. Only bound sessions share their work with the team — everything else on this machine stays private. Call it once per session; call again to move this session to a different team or role.",
+		schema: json.RawMessage(`{"type":"object","properties":{` +
+			`"session":{"type":"string","description":"hestia session id, e.g. brave-otter-42"},` +
+			`"role":{"type":"string","enum":["backend","frontend","qa"],"description":"Role this session works as"}},` +
+			`"required":["session","role"]}`),
+		run: runBind,
 	},
 }
 
@@ -121,13 +131,21 @@ func toolList() []map[string]any {
 type env struct {
 	cfg     *config.Config
 	client  *hubclient.Client
-	session string
+	session string // hestia session, from this Claude session's binding
+	role    string // role this Claude session speaks as
 }
 
 // newEnv loads config and builds the hub client. A non-empty message means
 // the tool should return it as-is: friendly setup guidance, not an error —
 // an unconfigured hestia is an expected state, since Claude Code launches
 // this server in every session.
+// newEnv resolves which team this particular Claude Code session belongs to.
+//
+// The MCP server is registered globally, so one process runs per Claude Code
+// session and every session on the machine has these tools. What separates
+// them is the binding: this session's own id decides which hestia session and
+// role it acts as, which is what lets two sessions work in two different rooms
+// at once.
 func newEnv() (*env, string) {
 	cfg, err := config.Load()
 	if err != nil {
@@ -136,14 +154,48 @@ func newEnv() (*env, string) {
 	client, err := hubclient.New(cfg)
 	if err != nil {
 		return nil, "hestia is not connected to a hub yet. Run:\n" +
-			"  hestia config set hub_url <url>\n  hestia config set auth_token <token>\n" +
-			"then join a session: hestia join <session-id> --role be|fe|qa"
+			"  hestia init --hub-url <url> --token <token> --role backend|fe|qa"
 	}
-	if cfg.ActiveSession == "" {
-		return nil, "hestia has no active team session. Run: hestia join <session-id> --role be|fe|qa (ask the hub operator for the session id)."
+
+	bindings, err := config.LoadBindings()
+	if err != nil {
+		return nil, "hestia bindings are unreadable: " + err.Error()
 	}
-	return &env{cfg: cfg, client: client, session: cfg.ActiveSession}, ""
+
+	// Preferred: this session's own id, which Claude Code passes to the MCP
+	// server it launches. Precise, and correct even with several sessions open
+	// in one project.
+	if claudeSession := config.CurrentSessionID(); claudeSession != "" {
+		bind, ok := bindings.Get(claudeSession)
+		if !ok {
+			return nil, unboundMessage
+		}
+		config.TouchBinding(claudeSession)
+		return &env{cfg: cfg, client: client, session: bind.Session, role: bind.Role}, ""
+	}
+
+	// Fallback: identify by project directory, which is documented for MCP
+	// servers. Only usable when one bound session lives in this project —
+	// never guess which team to speak for.
+	bind, err := bindings.ResolveForProject(os.Getenv("CLAUDE_PROJECT_DIR"))
+	switch {
+	case errors.Is(err, config.ErrAmbiguousBinding):
+		return nil, "several Claude Code sessions in this project are bound to hestia, and this " +
+			"one cannot identify itself (" + config.SessionIDEnv + " is unset), so it will not " +
+			"guess which team to speak for. Run `hestia bindings` to see them."
+	case err != nil:
+		return nil, unboundMessage
+	}
+	config.TouchBinding(bind.ClaudeSession)
+	return &env{cfg: cfg, client: client, session: bind.Session, role: bind.Role}, ""
 }
+
+// unboundMessage explains the opt-in, and why it exists.
+const unboundMessage = "this Claude Code session is not part of a hestia team yet.\n\n" +
+	"Use the `bind` tool with the session id and your role, or run:\n" +
+	"  hestia bind <session-id> --role backend|fe|qa\n\n" +
+	"Binding is per-session on purpose: only sessions you bind share their work " +
+	"with the team, so your other projects stay private."
 
 // decodeArgs unmarshals tool arguments; absent arguments leave the defaults.
 func decodeArgs(raw json.RawMessage, into any) string {
@@ -168,14 +220,14 @@ func member(cfg *config.Config) string {
 	return "member"
 }
 
-// fromName is the chat From field for messages this member posts: the role,
-// so the target daemon recognizes a real session asking (delegates never
-// answer other delegates).
-func fromName(cfg *config.Config) string {
-	if cfg.DefaultRole != "" {
-		return cfg.DefaultRole
+// fromName is the chat From field for messages this session posts: its bound
+// role, so the target daemon recognises a real session asking (embers never
+// answer other embers). Falls back to a named human when unbound.
+func (e *env) fromName() string {
+	if e.role != "" {
+		return e.role
 	}
-	return chatfmt.HumanName(member(cfg))
+	return chatfmt.HumanName(member(e.cfg))
 }
 
 // hubErr turns a hub failure into guidance the outer session can act on.
@@ -184,7 +236,7 @@ func hubErr(action string, err error) string {
 	case hubclient.IsUnauthorized(err):
 		return "the hub rejected the auth token; get the current one from the hub operator and run: hestia config set auth_token <token>"
 	case hubclient.IsNotFound(err):
-		return "the active session was not found on the hub; re-join with: hestia join <session-id> --role be|fe|qa"
+		return "the active session was not found on the hub; re-join with: hestia join <session-id> --role backend|fe|qa"
 	default:
 		return fmt.Sprintf("could not %s: %v (if the hub's tunnel restarted its URL changed; run: hestia config set hub_url <url>)", action, err)
 	}
@@ -214,7 +266,7 @@ func runAskTeam(ctx context.Context, raw json.RawMessage) (string, bool) {
 		return msg, true
 	}
 	if !chatfmt.ValidRole(args.Role) {
-		return fmt.Sprintf("invalid role %q: must be be, fe or qa", args.Role), true
+		return fmt.Sprintf("invalid role %q: must be backend, frontend or qa", args.Role), true
 	}
 	if strings.TrimSpace(args.Question) == "" {
 		return "question must not be empty", true
@@ -224,8 +276,8 @@ func runAskTeam(ctx context.Context, raw json.RawMessage) (string, bool) {
 	if e == nil {
 		return msg, false
 	}
-	if args.Role == e.cfg.DefaultRole {
-		return fmt.Sprintf("%s is your own role — its delegate answers from your context and will not reply to you. Ask a different role, or use notify_team to tell the team something.", args.Role), true
+	if args.Role == e.role {
+		return fmt.Sprintf("%s is your own role — its ember answers from your context and will not reply to you. Ask a different role, or use notify_team to tell the team something.", args.Role), true
 	}
 	timeout := time.Duration(args.TimeoutS * float64(time.Second))
 	if timeout <= 0 {
@@ -238,26 +290,26 @@ func runAskTeam(ctx context.Context, raw json.RawMessage) (string, bool) {
 	}
 
 	posted, err := e.client.Post(ctx, e.session, hub.PostMessage{
-		From: fromName(e.cfg), To: args.Role, Type: chatfmt.TypeQuestion, Body: args.Question,
+		From: e.fromName(), To: args.Role, Type: chatfmt.TypeQuestion, Body: args.Question,
 	})
 	if err != nil {
 		return hubErr("post the question", err), true
 	}
 
-	// An offline delegate cannot answer; return at once instead of burning
+	// An offline ember cannot answer; return at once instead of burning
 	// the timeout. The question stays queued for when its daemon connects.
 	if !slices.Contains(sess.Online, args.Role) {
-		return fmt.Sprintf("The %s delegate is offline right now. Your question is queued as %s and will be answered when %s's daemon connects — check later with get_digest.",
+		return fmt.Sprintf("The %s ember is offline right now. Your question is queued as %s and will be answered when %s's daemon connects — check later with get_digest.",
 			args.Role, posted.ID, args.Role), false
 	}
 
 	answer, ok := awaitAnswer(ctx, e, posted.ID, timeout)
 	if !ok {
-		return fmt.Sprintf("No answer from the %s delegate within %ds. The question is posted as %s; it will be answered when %s's daemon picks it up (check with get_digest).",
+		return fmt.Sprintf("No answer from the %s ember within %ds. The question is posted as %s; it will be answered when %s's daemon picks it up (check with get_digest).",
 			args.Role, int(timeout.Seconds()), posted.ID, args.Role), false
 	}
 	if answer.Type == chatfmt.TypeNeedsRealSession {
-		return fmt.Sprintf("Not authoritative — the %s delegate could not answer from its shared context and has flagged the question for %s's real session:\n\n%s",
+		return fmt.Sprintf("Not authoritative — the %s ember could not answer from its shared context and has flagged the question for %s's real session:\n\n%s",
 			args.Role, args.Role, answer.Body), false
 	}
 	return answer.Body, false
@@ -308,7 +360,7 @@ func runNotifyTeam(ctx context.Context, raw json.RawMessage) (string, bool) {
 		args.To = "all"
 	}
 	if !chatfmt.ValidTo(args.To) {
-		return fmt.Sprintf("invalid to %q: must be all, be, fe or qa", args.To), true
+		return fmt.Sprintf("invalid to %q: must be all, backend, frontend or qa", args.To), true
 	}
 
 	e, msg := newEnv()
@@ -316,7 +368,7 @@ func runNotifyTeam(ctx context.Context, raw json.RawMessage) (string, bool) {
 		return msg, false
 	}
 	posted, err := e.client.Post(ctx, e.session, hub.PostMessage{
-		From: fromName(e.cfg), To: args.To, Type: chatfmt.TypeNotice, Body: args.Summary,
+		From: e.fromName(), To: args.To, Type: chatfmt.TypeNotice, Body: args.Summary,
 	})
 	if err != nil {
 		return hubErr("post the notice", err), true
@@ -336,7 +388,7 @@ func runGetDigest(ctx context.Context, raw json.RawMessage) (string, bool) {
 	if e == nil {
 		return msg, false
 	}
-	d, err := e.client.Digest(ctx, e.session, member(e.cfg), e.cfg.DefaultRole, "", args.MaxLines, true)
+	d, err := e.client.Digest(ctx, e.session, member(e.cfg), e.role, "", args.MaxLines, true)
 	if err != nil {
 		return hubErr("fetch the digest", err), true
 	}
@@ -384,11 +436,11 @@ func runShareArtifact(ctx context.Context, raw json.RawMessage) (string, bool) {
 	name := filepath.Base(args.Path)
 
 	// A large artifact gets a distilled summary uploaded alongside it, so that
-	// delegates answering questions read a page instead of the whole file
+	// embers answering questions read a page instead of the whole file
 	// (DESIGN.md §8.5). The summary is produced here, on the uploader's own
 	// machine and subscription — the hub never calls a model.
 	summary, err := distill.SummarizeArtifact(ctx,
-		distill.NewRunner(e.cfg.DelegateMode, e.cfg.ClaudeBin, e.cfg.DelegateModel, e.cfg.DefaultRole),
+		distill.NewRunner(e.cfg.EmberMode, e.cfg.ClaudeBin, e.cfg.EmberModel, e.role),
 		name, args.Description, content)
 	if err != nil {
 		summary = "" // a failed summary must not block sharing the artifact
@@ -399,7 +451,7 @@ func runShareArtifact(ctx context.Context, raw json.RawMessage) (string, bool) {
 		return hubErr("upload the artifact", err), true
 	}
 	posted, err := e.client.Post(ctx, e.session, hub.PostMessage{
-		From: fromName(e.cfg), To: "all", Type: chatfmt.TypeArtifact,
+		From: e.fromName(), To: "all", Type: chatfmt.TypeArtifact,
 		Body: fmt.Sprintf("shared artifact %q (v%d): %s", art.Name, art.Version, args.Description),
 	})
 	if err != nil {
@@ -409,7 +461,7 @@ func runShareArtifact(ctx context.Context, raw json.RawMessage) (string, bool) {
 	}
 	note := ""
 	if summary != "" {
-		note = " A summary was distilled for teammates' delegates."
+		note = " A summary was distilled for teammates' embers."
 	}
 	return fmt.Sprintf("Shared %s v%d (%d bytes) — announced to the team as %s.%s", art.Name, art.Version, art.Size, posted.ID, note), false
 }
@@ -457,4 +509,79 @@ func noSuchArtifact(ctx context.Context, e *env, name string) string {
 		names[i] = a.Name
 	}
 	return fmt.Sprintf("no artifact named %q; available: %s", name, strings.Join(names, ", "))
+}
+
+// runBind opts the calling Claude Code session into a team.
+//
+// This is the one tool that works while unbound — it is how a session becomes
+// bound — so it resolves config directly instead of going through newEnv.
+func runBind(ctx context.Context, raw json.RawMessage) (string, bool) {
+	var args struct {
+		Session string `json:"session"`
+		Role    string `json:"role"`
+	}
+	if msg := decodeArgs(raw, &args); msg != "" {
+		return msg, true
+	}
+	if strings.TrimSpace(args.Session) == "" {
+		return "session must not be empty — ask the hub operator for the session id, or run `hestia session list`", true
+	}
+	if !chatfmt.ValidRole(args.Role) {
+		return fmt.Sprintf("invalid role %q: must be backend, frontend or qa", args.Role), true
+	}
+	claudeSession := config.CurrentSessionID()
+	if claudeSession == "" {
+		return "cannot tell which Claude Code session this is (" + config.SessionIDEnv + " is unset), so there is nothing to bind", true
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		return "hestia config is unreadable: " + err.Error(), true
+	}
+	if cfg.HubURL == "" {
+		return "hestia is not connected to a hub yet. Run: hestia init --hub-url <url> --token <token>", true
+	}
+	client, err := hubclient.New(cfg)
+	if err != nil {
+		return "hestia is not connected to a hub yet. Run: hestia init --hub-url <url> --token <token>", true
+	}
+	view, err := client.GetSession(ctx, args.Session)
+	if err != nil {
+		if hubclient.IsNotFound(err) {
+			return fmt.Sprintf("no session %q on the hub. Existing sessions: %s", args.Session, sessionNames(ctx, client)), true
+		}
+		return hubErr("reach the hub", err), true
+	}
+
+	dir, _ := os.Getwd()
+	if p := os.Getenv("CLAUDE_PROJECT_DIR"); p != "" {
+		dir = p
+	}
+	if created, err := cfg.EnsureUserID(); err == nil && created {
+		_ = cfg.Save()
+	}
+	if err := config.Bind(config.Binding{
+		ClaudeSession: claudeSession, Session: args.Session, Role: args.Role, ProjectDir: dir,
+	}); err != nil {
+		return "could not save the binding: " + err.Error(), true
+	}
+	if err := client.TouchUser(ctx, args.Session, cfg.UserID, member(cfg), args.Role); err != nil {
+		logf("register user: %v", err)
+	}
+	return fmt.Sprintf("Bound this session to %q (%s) as %s. Your work here now syncs to the team's %s context, "+
+		"and teammates can reach you with ask_team. Other Claude Code sessions on this machine are unaffected.",
+		view.Name, args.Session, args.Role, args.Role), false
+}
+
+// sessionNames lists the hub's sessions, for a not-found message that helps.
+func sessionNames(ctx context.Context, client *hubclient.Client) string {
+	sessions, err := client.ListSessions(ctx)
+	if err != nil || len(sessions) == 0 {
+		return "(none yet — create one with `hestia session new --name \"my-feature\"`)"
+	}
+	names := make([]string, 0, len(sessions))
+	for _, s := range sessions {
+		names = append(names, s.ID)
+	}
+	return strings.Join(names, ", ")
 }

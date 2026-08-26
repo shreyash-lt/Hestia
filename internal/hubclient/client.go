@@ -19,6 +19,7 @@ import (
 
 	"github.com/shreyash-lt/Hestia/internal/chatfmt"
 	"github.com/shreyash-lt/Hestia/internal/config"
+	"github.com/shreyash-lt/Hestia/internal/ctxfmt"
 	"github.com/shreyash-lt/Hestia/internal/hub"
 )
 
@@ -30,7 +31,10 @@ var ErrNotConfigured = errors.New("no hub_url configured (run: hestia config set
 type Client struct {
 	BaseURL string
 	Token   string
-	HTTP    *http.Client
+	// UserID identifies the person behind this client, so the hub can report
+	// which sessions they take part in.
+	UserID string
+	HTTP   *http.Client
 }
 
 // New builds a client from member config.
@@ -41,7 +45,8 @@ func New(cfg *config.Config) (*Client, error) {
 	return &Client{
 		BaseURL: strings.TrimRight(cfg.HubURL, "/"),
 		Token:   cfg.AuthToken,
-		// Generous: long-polling for a delegate answer runs on this client.
+		UserID:  cfg.UserID,
+		// Generous: long-polling for a ember answer runs on this client.
 		HTTP: &http.Client{Timeout: 5 * time.Minute},
 	}, nil
 }
@@ -142,9 +147,31 @@ func (c *Client) CreateSession(ctx context.Context, name string) (hub.Session, e
 
 // ListSessions returns all sessions known to the hub.
 func (c *Client) ListSessions(ctx context.Context) ([]hub.SessionView, error) {
+	return c.listSessions(ctx, "")
+}
+
+// MySessions returns only the sessions this user takes part in.
+func (c *Client) MySessions(ctx context.Context, userID string) ([]hub.SessionView, error) {
+	return c.listSessions(ctx, userID)
+}
+
+func (c *Client) listSessions(ctx context.Context, userID string) ([]hub.SessionView, error) {
+	q := url.Values{}
+	if userID != "" {
+		q.Set("user", userID)
+	}
 	var out []hub.SessionView
-	err := c.do(ctx, http.MethodGet, "/sessions", nil, nil, "", &out)
+	err := c.do(ctx, http.MethodGet, "/sessions", q, nil, "", &out)
 	return out, err
+}
+
+// TouchUser records this person's participation in a session.
+func (c *Client) TouchUser(ctx context.Context, id, userID, name, role string) error {
+	if userID == "" {
+		return nil
+	}
+	return c.postJSON(ctx, "/sessions/"+id+"/users",
+		map[string]string{"user_id": userID, "name": name, "role": role}, nil)
 }
 
 // GetSession returns one session plus live presence.
@@ -178,14 +205,102 @@ func (c *Client) Post(ctx context.Context, id string, m hub.PostMessage) (chatfm
 
 // Context returns the shared context.md.
 func (c *Client) Context(ctx context.Context, id string) (string, error) {
-	var out string
-	err := c.do(ctx, http.MethodGet, "/sessions/"+id+"/context", nil, nil, "", &out)
-	return out, err
+	body, _, err := c.ContextVersioned(ctx, id)
+	return body, err
 }
 
-// PutContext replaces context.md.
+// ContextVersioned returns context.md with the version it is at, for a
+// read-modify-write that must not clobber a teammate.
+func (c *Client) ContextVersioned(ctx context.Context, id string) (string, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url("/sessions/"+id+"/context", nil), nil)
+	if err != nil {
+		return "", 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return "", 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		return "", 0, &APIError{Status: resp.StatusCode, Msg: strings.TrimSpace(string(b))}
+	}
+	b, err := io.ReadAll(resp.Body)
+	version, _ := strconv.Atoi(resp.Header.Get("X-Hestia-Context-Version"))
+	return string(b), version, err
+}
+
+// PutContext replaces context.md unconditionally.
 func (c *Client) PutContext(ctx context.Context, id, body string) error {
-	return c.do(ctx, http.MethodPut, "/sessions/"+id+"/context", nil, strings.NewReader(body), "text/markdown", nil)
+	_, err := c.PutContextIfVersion(ctx, id, body, -1)
+	return err
+}
+
+// ContextEntries returns the structured shared memory: the active projection
+// by default, or the whole append-only log when all is true.
+func (c *Client) ContextEntries(ctx context.Context, id string, all bool) ([]ctxfmt.Entry, error) {
+	q := url.Values{}
+	if all {
+		q.Set("all", "true")
+	}
+	var out struct {
+		Entries []ctxfmt.Entry `json:"entries"`
+	}
+	err := c.do(ctx, http.MethodGet, "/sessions/"+id+"/context/entries", q, nil, "", &out)
+	return out.Entries, err
+}
+
+// AppendContextEntries adds facts to the shared memory. Appending never
+// conflicts with a teammate doing the same, so there is no version to send.
+func (c *Client) AppendContextEntries(ctx context.Context, id string, entries []ctxfmt.Entry) ([]ctxfmt.Entry, error) {
+	var out struct {
+		Entries []ctxfmt.Entry `json:"entries"`
+	}
+	err := c.postJSON(ctx, "/sessions/"+id+"/context/entries", map[string]any{"entries": entries}, &out)
+	return out.Entries, err
+}
+
+// CompactContext drops superseded entries from the log on disk.
+func (c *Client) CompactContext(ctx context.Context, id string) (int, error) {
+	var out struct {
+		Dropped int `json:"dropped"`
+	}
+	err := c.postJSON(ctx, "/sessions/"+id+"/context/compact", map[string]any{}, &out)
+	return out.Dropped, err
+}
+
+// ErrContextConflict means context.md moved on since it was read; re-read,
+// re-merge and try again.
+var ErrContextConflict = errors.New("context changed while we were merging")
+
+// PutContextIfVersion writes context.md only if it is still at ifVersion.
+// Pass a negative version to write unconditionally.
+func (c *Client) PutContextIfVersion(ctx context.Context, id, body string, ifVersion int) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.url("/sessions/"+id+"/context", nil), strings.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("Content-Type", "text/markdown")
+	if ifVersion >= 0 {
+		req.Header.Set("If-Match", strconv.Itoa(ifVersion))
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	version, _ := strconv.Atoi(resp.Header.Get("X-Hestia-Context-Version"))
+	if resp.StatusCode == http.StatusConflict {
+		return version, ErrContextConflict
+	}
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		return version, &APIError{Status: resp.StatusCode, Msg: strings.TrimSpace(string(b))}
+	}
+	io.Copy(io.Discard, resp.Body)
+	return version, nil
 }
 
 // Role returns roles/<role>.md.
@@ -195,7 +310,31 @@ func (c *Client) Role(ctx context.Context, id, role string) (string, error) {
 	return out, err
 }
 
-// PutRole replaces roles/<role>.md.
+// RoleEntries returns one role's context entries: the active projection by
+// default, or the whole log when all is true.
+func (c *Client) RoleEntries(ctx context.Context, id, role string, all bool) ([]ctxfmt.Entry, error) {
+	q := url.Values{}
+	if all {
+		q.Set("all", "true")
+	}
+	var out struct {
+		Entries []ctxfmt.Entry `json:"entries"`
+	}
+	err := c.do(ctx, http.MethodGet, "/sessions/"+id+"/roles/"+role+"/entries", q, nil, "", &out)
+	return out.Entries, err
+}
+
+// AppendRoleEntries adds facts to one role's context. Appending is what lets
+// several Claude Code sessions work as the same role without clobbering.
+func (c *Client) AppendRoleEntries(ctx context.Context, id, role string, entries []ctxfmt.Entry) ([]ctxfmt.Entry, error) {
+	var out struct {
+		Entries []ctxfmt.Entry `json:"entries"`
+	}
+	err := c.postJSON(ctx, "/sessions/"+id+"/roles/"+role+"/entries", map[string]any{"entries": entries}, &out)
+	return out.Entries, err
+}
+
+// PutRole replaces a role's context with one narrative entry.
 func (c *Client) PutRole(ctx context.Context, id, role, body string) error {
 	return c.do(ctx, http.MethodPut, "/sessions/"+id+"/roles/"+role, nil, strings.NewReader(body), "text/markdown", nil)
 }
@@ -313,7 +452,7 @@ func (c *Client) WSURL(id, role, name string, viewer bool) string {
 	case strings.HasPrefix(u, "http://"):
 		u = "ws://" + strings.TrimPrefix(u, "http://")
 	}
-	q := url.Values{"role": {role}, "name": {name}, "token": {c.Token}}
+	q := url.Values{"role": {role}, "name": {name}, "token": {c.Token}, "user": {c.UserID}}
 	if viewer {
 		q.Set("viewer", "1")
 	}

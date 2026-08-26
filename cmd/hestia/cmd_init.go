@@ -15,7 +15,7 @@ import (
 func init() {
 	register(command{
 		name:    "init",
-		usage:   "init --hub-url URL --token T --role be",
+		usage:   "init --hub-url URL --token T --role backend",
 		summary: "configure this member in one go; re-run any time to update",
 		run:     runInit,
 	})
@@ -28,8 +28,8 @@ func runInit(ctx context.Context, args []string) error {
 	role := fs.String("role", "", "your role: be | fe | qa")
 	name := fs.String("name", "", "your display name in chat")
 	session := fs.String("session", "", "active session id")
-	mode := fs.String("delegate-mode", "", "echo (free, canned replies) | claude (real delegate turns)")
-	model := fs.String("model", "", "model for delegate turns, e.g. sonnet")
+	mode := fs.String("ember-mode", "", "echo (free, canned replies) | claude (real ember turns)")
+	model := fs.String("model", "", "model for ember turns, e.g. sonnet")
 	noVerify := fs.Bool("no-verify", false, "skip checking that the hub is reachable")
 	if _, err := parseArgs(fs, args); err != nil {
 		return err
@@ -69,12 +69,12 @@ func runInit(ctx context.Context, args []string) error {
 			*token = prompt("Auth token (printed by the hub on start): ")
 		}
 		if *role == "" {
-			*role = prompt("Your role [be/fe/qa]: ")
+			*role = prompt("Your role [backend/frontend/qa]: ")
 		}
 	}
 	if !existed && *hubURL == "" {
 		return fail("nothing to configure.\n" +
-			"  hestia init --hub-url <url> --token <token> --role be|fe|qa")
+			"  hestia init --hub-url <url> --token <token> --role backend|fe|qa")
 	}
 
 	changes := []string{}
@@ -95,12 +95,18 @@ func runInit(ctx context.Context, args []string) error {
 	for _, kv := range [][2]string{
 		{"hub_url", *hubURL}, {"auth_token", *token}, {"default_role", *role},
 		{"name", *name}, {"active_session", *session},
-		{"delegate_mode", *mode}, {"delegate_model", *model},
+		{"ember_mode", *mode}, {"ember_model", *model},
 	} {
 		if err := set(kv[0], kv[1]); err != nil {
 			return err
 		}
 	}
+	// Every member needs a stable identity, generated once and never changed:
+	// it is how the hub and a dashboard know which sessions are yours.
+	if created, err := cfg.EnsureUserID(); err == nil && created {
+		changes = append(changes, "user_id = "+cfg.UserID+" (new)")
+	}
+
 	// A first init should have a name even if none was given.
 	if cfg.Name == "" {
 		if err := cfg.Set("name", cfg.DisplayName()); err == nil {
@@ -152,8 +158,11 @@ func verifyHub(ctx context.Context, cfg *config.Config) error {
 		return nil
 	}
 
+	fmt.Printf("\nyou are %s (%s) on this machine — every Claude Code session here\nreports as this user, so `hestia sessions --mine` shows your teams.\n",
+		cfg.DisplayName(), cfg.UserID)
+
 	if cfg.ActiveSession != "" {
-		fmt.Printf("\nyou are set up. Start your daemon:\n  hestia join %s --role %s\n", cfg.ActiveSession, cfg.DefaultRole)
+		fmt.Printf("\nStart your daemon:\n  hestia join %s --role %s\n", cfg.ActiveSession, cfg.DefaultRole)
 		return nil
 	}
 	sessions, err := client.ListSessions(ctx)

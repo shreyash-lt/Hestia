@@ -36,7 +36,7 @@ for _ in $(seq 1 50); do curl -fsS "$HUB_URL/healthz" >/dev/null 2>&1 && break; 
 
 hh config set hub_url "$HUB_URL" >/dev/null
 hh config set auth_token "$TOKEN" >/dev/null
-hh config set default_role be >/dev/null
+hh config set default_role backend >/dev/null
 S1=$(hh session new --name one 2>/dev/null | head -1)
 S2=$(hh session new --name two 2>/dev/null | head -1)
 hh config set active_session "$S1" >/dev/null

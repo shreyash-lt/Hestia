@@ -20,7 +20,7 @@ func TestDeleteAllSessionsKeepsTheHubAndItsToken(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "be", To: "all", Type: chatfmt.TypeChat, Body: "hi"}); err != nil {
+		if _, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "backend", To: "all", Type: chatfmt.TypeChat, Body: "hi"}); err != nil {
 			t.Fatal(err)
 		}
 	}

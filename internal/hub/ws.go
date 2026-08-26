@@ -42,6 +42,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		if err := s.store.TouchRole(sessionID, member.Role, member.Name, false); err != nil {
 			s.logf("touch role: %v", err)
 		}
+		if user := q.Get("user"); user != "" {
+			if err := s.store.TouchUser(sessionID, user, member.Name, member.Role); err != nil {
+				s.logf("touch user: %v", err)
+			}
+		}
 	}
 
 	events, unsubscribe := s.broker.subscribe(sessionID, member)

@@ -1,6 +1,6 @@
 // Package daemon is the member-side process started by `hestia join`. It holds
 // a WebSocket to the hub and answers messages addressed to its role by running
-// delegate turns locally (DESIGN.md §3, §8.2).
+// ember turns locally (DESIGN.md §3, §8.2).
 package daemon
 
 import (
@@ -30,7 +30,7 @@ type Daemon struct {
 	Runner    distill.Runner
 	Log       *log.Logger
 
-	// Queue depth: a delegate turn takes seconds, and a trio does not generate
+	// Queue depth: a ember turn takes seconds, and a trio does not generate
 	// bursts. Overflow is dropped with a log line rather than blocking the
 	// WebSocket reader.
 	queue chan chatfmt.Message
@@ -42,7 +42,7 @@ type Daemon struct {
 	firstJoin bool
 }
 
-// New builds a daemon. The runner decides whether delegate turns are real
+// New builds a daemon. The runner decides whether ember turns are real
 // (`claude -p`) or the free echo mode used by the plumbing tests.
 func New(c *hubclient.Client, cfg *config.Config, sessionID, role string, runner distill.Runner) *Daemon {
 	return &Daemon{
@@ -69,7 +69,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	worker := make(chan struct{})
 	go func() {
 		defer close(worker)
-		d.serveQueue(ctx) // one delegate turn at a time (DESIGN.md §8.2)
+		d.serveQueue(ctx) // one ember turn at a time (DESIGN.md §8.2)
 	}()
 
 	backoff := time.Second
@@ -109,7 +109,7 @@ func (d *Daemon) connectAndServe(ctx context.Context) error {
 	defer conn.CloseNow()
 	conn.SetReadLimit(8 << 20)
 
-	d.Log.Printf("connected to %s as %s (%s), delegate mode: %s", d.SessionID, d.Role, d.Name, d.Runner.Mode())
+	d.Log.Printf("connected to %s as %s (%s), ember mode: %s", d.SessionID, d.Role, d.Name, d.Runner.Mode())
 
 	// Catch up over REST before trusting the live stream: anything posted
 	// while we were disconnected is only in chat.md.
@@ -146,7 +146,7 @@ const backlogWindow = 50
 // catchUp replays messages posted while this daemon was not connected.
 //
 // On a first join there is no cursor, and replaying the whole chat as if it
-// were new would have the delegate answer conversations that finished days
+// were new would have the ember answer conversations that finished days
 // ago. So a first join fast-forwards to the end — except for questions
 // addressed to this role that nobody has answered yet, which are exactly what
 // a teammate is still waiting on.
@@ -184,7 +184,7 @@ func (d *Daemon) catchUpFirstJoin(ctx context.Context) error {
 		window = window[len(window)-backlogWindow:]
 	}
 	replied := map[string]bool{}
-	me := chatfmt.DelegateName(d.Role)
+	me := chatfmt.EmberName(d.Role)
 	for _, m := range msgs {
 		if m.From == me && m.Re != "" {
 			replied[m.Re] = true
@@ -207,7 +207,7 @@ func (d *Daemon) catchUpFirstJoin(ctx context.Context) error {
 	return nil
 }
 
-// observe advances the cursor and enqueues a delegate turn if the message
+// observe advances the cursor and enqueues a ember turn if the message
 // warrants one.
 func (d *Daemon) observe(m chatfmt.Message) {
 	if seq, ok := chatfmt.ParseID(m.ID); ok {
@@ -222,11 +222,11 @@ func (d *Daemon) observe(m chatfmt.Message) {
 	select {
 	case d.queue <- m:
 	default:
-		d.Log.Printf("delegate queue full — dropping %s (it stays in chat; ask again)", m.ID)
+		d.Log.Printf("ember queue full — dropping %s (it stays in chat; ask again)", m.ID)
 	}
 }
 
-// serveQueue runs delegate turns strictly one at a time.
+// serveQueue runs ember turns strictly one at a time.
 func (d *Daemon) serveQueue(ctx context.Context) {
 	for {
 		select {
@@ -237,11 +237,11 @@ func (d *Daemon) serveQueue(ctx context.Context) {
 				continue
 			}
 			// Marked before the turn runs, so a retry can never pay for the
-			// same expensive delegate turn twice…
+			// same expensive ember turn twice…
 			d.answered[m.ID] = true
 			err := d.handle(ctx, m)
 			if err != nil && ctx.Err() == nil {
-				d.Log.Printf("delegate turn for %s failed: %v", m.ID, err)
+				d.Log.Printf("ember turn for %s failed: %v", m.ID, err)
 				err = d.postError(ctx, m, err)
 			}
 			// …but if nothing reached the chat at all — the hub was down for
@@ -255,15 +255,15 @@ func (d *Daemon) serveQueue(ctx context.Context) {
 	}
 }
 
-// postError tells the asker that the delegate could not run, instead of
+// postError tells the asker that the ember could not run, instead of
 // leaving ask_team to time out in silence. It returns the posting error, so
 // the caller can tell "we told them it failed" from "we could not even do
 // that".
 func (d *Daemon) postError(ctx context.Context, m chatfmt.Message, cause error) error {
-	body := fmt.Sprintf("%s delegate could not answer: %v. Ask %s's real session.",
+	body := fmt.Sprintf("%s ember could not answer: %v. Ask %s's real session.",
 		strings.ToUpper(d.Role), cause, d.Name)
 	_, err := d.Client.Post(ctx, d.SessionID, hub.PostMessage{
-		From: chatfmt.DelegateName(d.Role), To: replyTo(m), Type: chatfmt.TypeNeedsRealSession, Re: m.ID, Body: body,
+		From: chatfmt.EmberName(d.Role), To: replyTo(m), Type: chatfmt.TypeNeedsRealSession, Re: m.ID, Body: body,
 	})
 	if err != nil {
 		d.Log.Printf("posting the failure notice also failed: %v", err)

@@ -7,14 +7,14 @@ import (
 )
 
 // ArtifactSummaryThreshold is the size past which an uploaded artifact gets a
-// distilled summary (DESIGN.md §8.5). Below it, delegates can afford to read
+// distilled summary (DESIGN.md §8.5). Below it, embers can afford to read
 // the whole file, and a summary would only add a lossy layer.
 const ArtifactSummaryThreshold = 20 << 10 // 20 KiB
 
 // artifactSummaryMaxChars bounds what is fed to the summary pass.
 const artifactSummaryMaxChars = 200_000
 
-// SummarizeArtifact produces the summary delegates read instead of a large
+// SummarizeArtifact produces the summary embers read instead of a large
 // artifact. It returns an empty string — with no error — whenever a summary is
 // not warranted: a small file, a binary, or a member running in echo mode.
 // Callers upload whatever it returns and simply skip an empty result.

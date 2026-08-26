@@ -36,20 +36,29 @@ const syncMaxChars = 60_000
 
 // SyncResult describes what a sync run did, for logging and tests.
 type SyncResult struct {
-	Skipped  string // non-empty when nothing was done, and why
-	Updates  string // the distilled teammate-facing updates
-	Notified bool   // whether a notice was posted to chat
+	Skipped        string // non-empty when nothing was done, and why
+	Updates        string // the distilled teammate-facing updates
+	Notified       bool   // whether a notice was posted to chat
+	ContextUpdated bool   // whether the shared memory gained anything
+	TeamFacts      int    // entries filed into the shared memory
+	RoleFacts      int    // entries filed into this role's own context
 }
 
-// Sync is the Stop hook entry point: it reads the hook JSON from stdin, wires
-// up config, hub client and AI runner, and runs one sync.
+// Sync is the Stop hook entry point: it reads the hook JSON from stdin, works
+// out whether this Claude Code session is bound to a hestia session at all,
+// and if so runs one sync.
 //
-// The hook budget is the whole design here: it must cost nothing when hestia
-// is not in use, because it runs after every turn of every session on this
-// machine, alongside whatever other tooling the developer already has. Every
-// guard below is ordered cheapest-first for that reason.
-func Sync(ctx context.Context, in io.Reader) (SyncResult, error) {
-	// Guard 1 — cheapest possible: this process was started by a delegate
+// The hook budget is the whole design here: it runs after every turn of every
+// Claude Code session on this machine — there are routinely a dozen, across
+// unrelated projects — so the guards are ordered cheapest-first and the
+// overwhelmingly common answer is "not mine, do nothing".
+func Sync(ctx context.Context, in io.Reader) (SyncResult, error) { return sync(ctx, in, false) }
+
+// SyncForce runs a sync even when the delta looks too small to bother with.
+func SyncForce(ctx context.Context, in io.Reader) (SyncResult, error) { return sync(ctx, in, true) }
+
+func sync(ctx context.Context, in io.Reader, force bool) (SyncResult, error) {
+	// Guard 1 — cheapest possible: this process was started by a ember
 	// turn. Syncing here would spawn another `claude -p`, which would fire
 	// this hook again. Bail before touching the disk.
 	if distill.InternalInvocation() {
@@ -60,53 +69,97 @@ func Sync(ctx context.Context, in io.Reader) (SyncResult, error) {
 	if err := json.NewDecoder(io.LimitReader(in, 1<<20)).Decode(&input); err != nil && err != io.EOF {
 		return SyncResult{Skipped: "unreadable hook input"}, nil
 	}
-
-	// Guard 2 — no active hestia session means there is nothing to sync to.
-	cfg, err := config.Load()
-	if err != nil || cfg.ActiveSession == "" || cfg.HubURL == "" || cfg.DefaultRole == "" {
-		return SyncResult{Skipped: "no active hestia session"}, nil
+	claudeSession := input.SessionID
+	if claudeSession == "" {
+		claudeSession = config.CurrentSessionID()
 	}
-	if cfg.DelegateMode == "echo" {
-		return SyncResult{Skipped: "delegate_mode is echo"}, nil
+	if claudeSession == "" {
+		return SyncResult{Skipped: "no Claude Code session id in the hook input"}, nil
+	}
+
+	// Guard 2 — the opt-in. A session only syncs if someone explicitly bound
+	// it, so work in every other session on this machine is left alone.
+	bindings, err := config.LoadBindings()
+	if err != nil {
+		return SyncResult{Skipped: "bindings unreadable"}, nil
+	}
+	bind, ok := bindings.Get(claudeSession)
+	if !ok {
+		return SyncResult{Skipped: "this Claude Code session is not bound to a hestia session"}, nil
+	}
+
+	cfg, err := config.Load()
+	if err != nil || cfg.HubURL == "" {
+		return SyncResult{Skipped: "no hub configured"}, nil
+	}
+	if cfg.EmberMode == "echo" {
+		return SyncResult{Skipped: "ember_mode is echo"}, nil
 	}
 	client, err := hubclient.New(cfg)
 	if err != nil {
 		return SyncResult{Skipped: "hub not configured"}, nil
 	}
+
+	config.TouchBinding(claudeSession)
 	syncer := &Syncer{
-		Config: cfg,
-		Client: client,
-		Runner: distill.NewRunner(cfg.DelegateMode, cfg.ClaudeBin, cfg.DelegateModel, cfg.DefaultRole),
+		Config:        cfg,
+		Client:        client,
+		Runner:        distill.NewRunner(cfg.EmberMode, cfg.ClaudeBin, cfg.EmberModel, bind.Role),
+		Session:       bind.Session,
+		Role:          bind.Role,
+		ProjectDir:    bind.ProjectDir,
+		ClaudeSession: claudeSession,
+		Force:         force,
 	}
 	return syncer.Run(ctx, input)
 }
 
 // Syncer performs one sync with explicit dependencies, so the whole pass can
 // be exercised in tests without a hub over the network or a real model call.
+//
+// Session and Role come from the binding, not from global config: two Claude
+// Code sessions on one machine can be bound to different hestia sessions and
+// different roles at the same time.
 type Syncer struct {
-	Config *config.Config
-	Client *hubclient.Client
-	Runner distill.Runner
+	Config     *config.Config
+	Client     *hubclient.Client
+	Runner     distill.Runner
+	Session    string
+	Role       string
+	ProjectDir string
+
+	// ClaudeSession is which Claude Code session produced this work. Several
+	// sessions can share a role, so facts record where they came from.
+	ClaudeSession string
+
+	// Force skips the "is this delta worth a model call" heuristic. The hook
+	// never sets it; `hestia sync-hook --force` does, for a developer who
+	// wants their work shared now rather than at the next natural sync.
+	Force bool
 }
 
-// Run distils the transcript delta for one Claude Code session into this
-// member's role file on the hub, and announces anything teammate-relevant.
+// Run distils the transcript delta for one Claude Code session into that
+// binding's role file on the hub, folds anything cross-cutting into the shared
+// context, and announces teammate-relevant changes.
 func (s *Syncer) Run(ctx context.Context, input HookInput) (SyncResult, error) {
+	if s.Session == "" || s.Role == "" {
+		return SyncResult{Skipped: "no session bound"}, nil
+	}
 	if input.TranscriptPath == "" {
 		return SyncResult{Skipped: "no transcript path in hook input"}, nil
 	}
 
-	// This hook fires for EVERY Claude Code session on the machine, in every
-	// directory. Work in an unrelated repo must never be distilled into this
-	// member's role file, or the team gets told about a feature they have
-	// nothing to do with. The check lives here rather than in Sync so that no
-	// entry point can bypass it.
-	cwd := input.CWD
-	if cwd == "" {
-		cwd, _ = os.Getwd()
-	}
-	if !s.Config.InProject(cwd) {
-		return SyncResult{Skipped: "session is outside the joined project (" + s.Config.ProjectDir + ")"}, nil
+	// Defence in depth behind the binding: a bound session that has wandered
+	// into another repo still must not report that work as this project's.
+	if s.ProjectDir != "" {
+		cwd := input.CWD
+		if cwd == "" {
+			cwd, _ = os.Getwd()
+		}
+		scoped := &config.Config{ProjectDir: s.ProjectDir}
+		if !scoped.InProject(cwd) {
+			return SyncResult{Skipped: "session is outside the bound project (" + s.ProjectDir + ")"}, nil
+		}
 	}
 
 	// Guard 3 — the cheap heuristic, before any model call: has enough
@@ -119,7 +172,7 @@ func (s *Syncer) Run(ctx context.Context, input HookInput) (SyncResult, error) {
 	if delta.Empty() {
 		return SyncResult{Skipped: "no new turns"}, nil
 	}
-	if delta.Trivial() {
+	if delta.Trivial() && !s.Force {
 		writeMark(mark, delta.LastUUID)
 		return SyncResult{Skipped: "delta too small to be worth a sync"}, nil
 	}
@@ -135,21 +188,34 @@ func (s *Syncer) Run(ctx context.Context, input HookInput) (SyncResult, error) {
 		return SyncResult{Skipped: "nothing teammate-relevant in this delta"}, nil
 	}
 
-	if err := s.mergeIntoRoleFile(ctx, updates); err != nil {
+	team, role, err := s.recordFacts(ctx, updates)
+	if err != nil {
+		// The hub did not take the facts. Leave the mark alone so the next
+		// sync retries this delta rather than silently dropping it.
 		return SyncResult{}, err
 	}
-	// The mark only advances once the hub has the update: a failure halfway
-	// must leave the work to be retried, not silently dropped.
+	// Advance once the delta has been CONSIDERED, not only when it produced
+	// entries: work with nothing worth recording has still been looked at, and
+	// re-distilling it on every future sync would burn a model call each time.
 	writeMark(mark, delta.LastUUID)
+	if team+role == 0 {
+		return SyncResult{Skipped: "nothing worth recording in this delta", Updates: updates}, nil
+	}
 
-	return SyncResult{Updates: updates, Notified: s.postNotice(ctx, updates)}, nil
+	return SyncResult{
+		Updates:        updates,
+		Notified:       s.postNotice(ctx, updates),
+		ContextUpdated: team > 0,
+		TeamFacts:      team,
+		RoleFacts:      role,
+	}, nil
 }
 
 // distillUpdates turns the transcript delta into teammate-facing bullets.
 func (s *Syncer) distillUpdates(ctx context.Context, delta transcript.Delta) (string, error) {
 	prompt, err := distill.Render(distill.TemplateSyncUpdate, distill.Vars{
-		Role:       s.Config.DefaultRole,
-		MemberName: s.Config.Name,
+		Role:       s.Role,
+		MemberName: s.Config.DisplayName(),
 		Transcript: delta.Format(syncMaxChars),
 	})
 	if err != nil {
@@ -166,44 +232,19 @@ func (s *Syncer) distillUpdates(ctx context.Context, delta transcript.Delta) (st
 	return out, nil
 }
 
-// mergeIntoRoleFile rewrites the role file with the new updates folded in.
-func (s *Syncer) mergeIntoRoleFile(ctx context.Context, updates string) error {
-	existing, err := s.Client.Role(ctx, s.Config.ActiveSession, s.Config.DefaultRole)
-	if err != nil {
-		return err
-	}
-	prompt, err := distill.Render(distill.TemplateSyncMerge, distill.Vars{
-		Role:        s.Config.DefaultRole,
-		MemberName:  s.Config.Name,
-		RoleContext: existing,
-		Updates:     updates,
-	})
-	if err != nil {
-		return err
-	}
-	merged, err := s.Runner.Run(ctx, prompt)
-	if err != nil {
-		return fmt.Errorf("role file merge: %w", err)
-	}
-	if strings.TrimSpace(merged) == "" {
-		return fmt.Errorf("role file merge produced nothing")
-	}
-	return s.Client.PutRole(ctx, s.Config.ActiveSession, s.Config.DefaultRole, merged)
-}
-
 // postNotice announces the change in chat as one short line. Teammates'
-// delegates read chat, so this is the drip feed that keeps them current
+// embers read chat, so this is the drip feed that keeps them current
 // without anyone asking a question.
 func (s *Syncer) postNotice(ctx context.Context, updates string) bool {
 	line := headline(updates)
 	if line == "" {
 		return false
 	}
-	_, err := s.Client.Post(ctx, s.Config.ActiveSession, hub.PostMessage{
-		From: s.Config.DefaultRole,
+	_, err := s.Client.Post(ctx, s.Session, hub.PostMessage{
+		From: s.Role,
 		To:   "all",
 		Type: chatfmt.TypeNotice,
-		Body: fmt.Sprintf("%s: %s", strings.ToUpper(s.Config.DefaultRole), line),
+		Body: fmt.Sprintf("%s: %s", strings.ToUpper(s.Role), line),
 	})
 	return err == nil
 }

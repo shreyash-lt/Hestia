@@ -122,7 +122,7 @@ func TestChatEndpoints(t *testing.T) {
 
 	var posted chatfmt.Message
 	resp := h.json(t, http.MethodPost, "/api/v1/sessions/"+sess.ID+"/chat",
-		PostMessage{From: "fe", To: "be", Type: chatfmt.TypeQuestion, Body: "what is the /users contract?"}, &posted)
+		PostMessage{From: "frontend", To: "backend", Type: chatfmt.TypeQuestion, Body: "what is the /users contract?"}, &posted)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("post chat: status %d", resp.StatusCode)
 	}
@@ -143,10 +143,10 @@ func TestChatEndpoints(t *testing.T) {
 	}
 
 	for _, bad := range []PostMessage{
-		{From: "", To: "be", Body: "x"},
-		{From: "fe", To: "pm", Body: "x"},
-		{From: "fe", To: "be", Type: "gossip", Body: "x"},
-		{From: "fe", To: "be", Body: "   "},
+		{From: "", To: "backend", Body: "x"},
+		{From: "frontend", To: "pm", Body: "x"},
+		{From: "frontend", To: "backend", Type: "gossip", Body: "x"},
+		{From: "frontend", To: "backend", Body: "   "},
 	} {
 		if resp := h.json(t, http.MethodPost, "/api/v1/sessions/"+sess.ID+"/chat", bad, nil); resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("invalid post %+v: status %d, want 400", bad, resp.StatusCode)
@@ -162,13 +162,15 @@ func TestRoleContextAndDigestEndpoints(t *testing.T) {
 	sess := h.newSession(t)
 
 	body := "# BE — role context\n## Current interfaces\nGET /users -> {items, next_cursor}\n"
-	if resp := h.req(t, http.MethodPut, "/api/v1/sessions/"+sess.ID+"/roles/be", strings.NewReader(body), "text/markdown"); resp.StatusCode != http.StatusOK {
+	if resp := h.req(t, http.MethodPut, "/api/v1/sessions/"+sess.ID+"/roles/backend", strings.NewReader(body), "text/markdown"); resp.StatusCode != http.StatusOK {
 		t.Fatalf("put role: status %d", resp.StatusCode)
 	}
-	resp := h.req(t, http.MethodGet, "/api/v1/sessions/"+sess.ID+"/roles/be", nil, "")
+	// A role's context is a projection over entries now, so PUT round-trips
+	// through an overview entry rather than storing the bytes verbatim.
+	resp := h.req(t, http.MethodGet, "/api/v1/sessions/"+sess.ID+"/roles/backend", nil, "")
 	got, _ := io.ReadAll(resp.Body)
-	if string(got) != body {
-		t.Errorf("role file = %q", got)
+	if !strings.Contains(string(got), "GET /users -> {items, next_cursor}") {
+		t.Errorf("role context = %q, want it to contain what was written", got)
 	}
 	if resp := h.req(t, http.MethodPut, "/api/v1/sessions/"+sess.ID+"/roles/pm", strings.NewReader("x"), "text/markdown"); resp.StatusCode != http.StatusNotFound {
 		t.Errorf("unknown role: status %d, want 404", resp.StatusCode)
@@ -184,14 +186,14 @@ func TestRoleContextAndDigestEndpoints(t *testing.T) {
 
 	// Digest: excludes the reader's own messages, surfaces what needs a human.
 	for _, m := range []PostMessage{
-		{From: "be", To: "all", Type: chatfmt.TypeChat, Body: "mine, should not appear"},
-		{From: "fe", To: "be", Type: chatfmt.TypeNeedsRealSession, Body: "need the real BE session to check line 40"},
+		{From: "backend", To: "all", Type: chatfmt.TypeChat, Body: "mine, should not appear"},
+		{From: "frontend", To: "backend", Type: chatfmt.TypeNeedsRealSession, Body: "need the real BE session to check line 40"},
 		{From: "qa", To: "all", Type: chatfmt.TypeNotice, Body: "QA: added a regression suite"},
 	} {
 		h.json(t, http.MethodPost, "/api/v1/sessions/"+sess.ID+"/chat", m, nil)
 	}
 	var d Digest
-	h.json(t, http.MethodGet, "/api/v1/sessions/"+sess.ID+"/digest?member=be&role=be", nil, &d)
+	h.json(t, http.MethodGet, "/api/v1/sessions/"+sess.ID+"/digest?member=backend&role=backend", nil, &d)
 	if strings.Contains(d.Markdown, "should not appear") {
 		t.Error("digest echoes the reader's own messages back at them")
 	}
@@ -204,7 +206,7 @@ func TestRoleContextAndDigestEndpoints(t *testing.T) {
 
 	// The cursor advanced, so a second digest is empty.
 	var d2 Digest
-	h.json(t, http.MethodGet, "/api/v1/sessions/"+sess.ID+"/digest?member=be&role=be", nil, &d2)
+	h.json(t, http.MethodGet, "/api/v1/sessions/"+sess.ID+"/digest?member=backend&role=backend", nil, &d2)
 	if d2.Count != 0 {
 		t.Errorf("second digest returned %d messages, want 0 (cursor did not advance)", d2.Count)
 	}
@@ -217,7 +219,7 @@ func TestArtifactEndpoints(t *testing.T) {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	mw.WriteField("description", "the API contract")
-	mw.WriteField("uploaded_by", "be")
+	mw.WriteField("uploaded_by", "backend")
 	mw.WriteField("summary", "one endpoint: GET /users")
 	fw, _ := mw.CreateFormFile("file", "openapi.yaml")
 	fw.Write([]byte("openapi: 3.1.0\n"))
@@ -264,7 +266,7 @@ func TestWebSocketFanoutAndPresence(t *testing.T) {
 	defer cancel()
 
 	wsURL := strings.Replace(h.http.URL, "http://", "ws://", 1) +
-		"/api/v1/sessions/" + sess.ID + "/ws?role=be&name=shreyash&token=" + h.token
+		"/api/v1/sessions/" + sess.ID + "/ws?role=backend&name=shreyash&token=" + h.token
 	conn, _, err := websocket.Dial(ctx, wsURL, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -276,15 +278,15 @@ func TestWebSocketFanoutAndPresence(t *testing.T) {
 	}
 	// Presence is what lets ask_team fail fast when nobody is home.
 	deadline := time.Now().Add(2 * time.Second)
-	for !h.Online(sess.ID, "be") && time.Now().Before(deadline) {
+	for !h.Online(sess.ID, "backend") && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !h.Online(sess.ID, "be") {
-		t.Fatal("hub does not report the be daemon as online")
+	if !h.Online(sess.ID, "backend") {
+		t.Fatal("hub does not report the backend daemon as online")
 	}
 
 	h.json(t, http.MethodPost, "/api/v1/sessions/"+sess.ID+"/chat",
-		PostMessage{From: "fe", To: "be", Type: chatfmt.TypeQuestion, Body: "ping"}, nil)
+		PostMessage{From: "frontend", To: "backend", Type: chatfmt.TypeQuestion, Body: "ping"}, nil)
 
 	for {
 		ev := readEvent(t, ctx, conn)
@@ -298,14 +300,14 @@ func TestWebSocketFanoutAndPresence(t *testing.T) {
 		if err := json.Unmarshal(ev.Data, &m); err != nil {
 			t.Fatal(err)
 		}
-		if m.Body != "ping" || m.To != "be" {
+		if m.Body != "ping" || m.To != "backend" {
 			t.Fatalf("fanned-out message = %+v", m)
 		}
 		break
 	}
 
 	// Client -> hub over the same socket.
-	out, _ := json.Marshal(PostMessage{From: "be-delegate", To: "fe", Type: chatfmt.TypeAnswer, Re: chatfmt.FormatID(1), Body: "cursor paginated"})
+	out, _ := json.Marshal(PostMessage{From: "backend-ember", To: "frontend", Type: chatfmt.TypeAnswer, Re: chatfmt.FormatID(1), Body: "cursor paginated"})
 	if err := conn.Write(ctx, websocket.MessageText, out); err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +317,7 @@ func TestWebSocketFanoutAndPresence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(msgs) == 2 && msgs[1].From == "be-delegate" {
+		if len(msgs) == 2 && msgs[1].From == "backend-ember" {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -339,7 +341,7 @@ func readEvent(t *testing.T, ctx context.Context, conn *websocket.Conn) Event {
 // The digest is how a `needs_real_session` item reaches the person who can
 // actually answer it. That message is addressed to whoever asked, so the
 // naive "hide my own messages" filter would lose it entirely.
-func TestDigestSurfacesOwnDelegateRefusals(t *testing.T) {
+func TestDigestSurfacesOwnEmberRefusals(t *testing.T) {
 	h := newTestHub(t)
 	sess := h.newSession(t)
 	post := func(m PostMessage) chatfmt.Message {
@@ -348,24 +350,28 @@ func TestDigestSurfacesOwnDelegateRefusals(t *testing.T) {
 		return out
 	}
 
-	q1 := post(PostMessage{From: "fe", To: "be", Type: chatfmt.TypeQuestion, Body: "what does GET /users return?"})
-	post(PostMessage{From: "be-delegate", To: "fe", Type: chatfmt.TypeAnswer, Re: q1.ID, Body: "cursor paginated"})
-	q2 := post(PostMessage{From: "fe", To: "be", Type: chatfmt.TypeQuestion, Body: "does line 40 handle empty arrays?"})
-	post(PostMessage{From: "be-delegate", To: "fe", Type: chatfmt.TypeNeedsRealSession, Re: q2.ID, Body: "I cannot see the handler source"})
+	q1 := post(PostMessage{From: "frontend", To: "backend", Type: chatfmt.TypeQuestion, Body: "what does GET /users return?"})
+	post(PostMessage{From: "backend-ember", To: "frontend", Type: chatfmt.TypeAnswer, Re: q1.ID, Body: "cursor paginated"})
+	q2 := post(PostMessage{From: "frontend", To: "backend", Type: chatfmt.TypeQuestion, Body: "does line 40 handle empty arrays?"})
+	post(PostMessage{From: "backend-ember", To: "frontend", Type: chatfmt.TypeNeedsRealSession, Re: q2.ID, Body: "I cannot see the handler source"})
 
 	var d Digest
-	h.json(t, http.MethodGet, "/api/v1/sessions/"+sess.ID+"/digest?member=be&role=be", nil, &d)
+	h.json(t, http.MethodGet, "/api/v1/sessions/"+sess.ID+"/digest?member=backend&role=backend", nil, &d)
 
 	if d.Pending != 1 {
 		t.Errorf("pending = %d, want 1 (only the unanswered one)\n%s", d.Pending, d.Markdown)
 	}
-	if !strings.Contains(d.Markdown, "your delegate could not answer") {
-		t.Errorf("be's own delegate's refusal never reached be:\n%s", d.Markdown)
+	if !strings.Contains(d.Markdown, "your ember could not answer") {
+		t.Errorf("backend's own ember's refusal never reached be:\n%s", d.Markdown)
 	}
 	if !strings.Contains(d.Markdown, "does line 40 handle empty arrays?") {
 		t.Errorf("the refusal does not quote the question it refused:\n%s", d.Markdown)
 	}
-	pendingSection, _, _ := strings.Cut(strings.SplitN(d.Markdown, "**Needs your real session**", 2)[1], "\n**")
+	parts := strings.SplitN(d.Markdown, "**Needs your real session**", 2)
+	if len(parts) < 2 {
+		t.Fatalf("digest has no pending section:\n%s", d.Markdown)
+	}
+	pendingSection, _, _ := strings.Cut(parts[1], "\n**")
 	if strings.Contains(pendingSection, "what does GET /users return?") {
 		t.Errorf("an already-answered question was listed as needing a human:\n%s", d.Markdown)
 	}
@@ -375,7 +381,7 @@ func TestDigestSurfacesOwnDelegateRefusals(t *testing.T) {
 
 	// And the asker sees the refusal too, as a message addressed to them.
 	var feDigest Digest
-	h.json(t, http.MethodGet, "/api/v1/sessions/"+sess.ID+"/digest?member=fe&role=fe", nil, &feDigest)
+	h.json(t, http.MethodGet, "/api/v1/sessions/"+sess.ID+"/digest?member=frontend&role=frontend", nil, &feDigest)
 	if feDigest.Pending != 1 || !strings.Contains(feDigest.Markdown, "cannot see the handler source") {
 		t.Errorf("the asker's digest missed the refusal:\n%s", feDigest.Markdown)
 	}

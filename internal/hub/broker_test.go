@@ -36,7 +36,7 @@ func TestSubscribeUnsubscribeDoesNotRaceWithPublish(t *testing.T) {
 		clients.Add(1)
 		go func(i int) {
 			defer clients.Done()
-			events, unsubscribe := b.subscribe(session, Member{Role: "be"})
+			events, unsubscribe := b.subscribe(session, Member{Role: "backend"})
 			// Drain a little, like a real client, then leave mid-fan-out.
 			for j := 0; j < 3; j++ {
 				select {
@@ -61,7 +61,7 @@ func TestSubscribeUnsubscribeDoesNotRaceWithPublish(t *testing.T) {
 func TestSlowSubscriberIsDropped(t *testing.T) {
 	b := newBroker()
 	const session = "calm-lynx-11"
-	_, unsubscribe := b.subscribe(session, Member{Role: "fe"})
+	_, unsubscribe := b.subscribe(session, Member{Role: "frontend"})
 	defer unsubscribe()
 
 	done := make(chan struct{})
@@ -81,19 +81,19 @@ func TestSlowSubscriberIsDropped(t *testing.T) {
 func TestPresenceIgnoresViewers(t *testing.T) {
 	b := newBroker()
 	const session = "tidy-yak-30"
-	_, closeDaemon := b.subscribe(session, Member{Role: "be"})
+	_, closeDaemon := b.subscribe(session, Member{Role: "backend"})
 	defer closeDaemon()
-	_, closeBrowser := b.subscribe(session, Member{Role: "be", IsViewer: true})
+	_, closeBrowser := b.subscribe(session, Member{Role: "backend", IsViewer: true})
 	defer closeBrowser()
 
 	p := b.presence(session)
-	if len(p.Roles) != 1 || p.Roles[0] != "be" {
-		t.Errorf("roles = %v, want just [be] — a browser tab is not a delegate", p.Roles)
+	if len(p.Roles) != 1 || p.Roles[0] != "backend" {
+		t.Errorf("roles = %v, want just [be] — a browser tab is not a ember", p.Roles)
 	}
 	if len(p.Members) != 2 {
 		t.Errorf("members = %d, want 2 (the UI should still show the viewer)", len(p.Members))
 	}
-	if !b.roleOnline(session, "be") || b.roleOnline(session, "fe") {
+	if !b.roleOnline(session, "backend") || b.roleOnline(session, "frontend") {
 		t.Error("roleOnline is wrong")
 	}
 }

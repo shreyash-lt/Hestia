@@ -1,8 +1,10 @@
 package hub
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -31,7 +33,7 @@ func TestAppendAssignsSequentialIDs(t *testing.T) {
 	s := newStore(t)
 	sess := mustSession(t, s)
 	for i := 1; i <= 3; i++ {
-		m, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "be", To: "all", Type: chatfmt.TypeChat, Body: "hi"})
+		m, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "backend", To: "all", Type: chatfmt.TypeChat, Body: "hi"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -69,7 +71,7 @@ func TestReopenReusesSessionsAndSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 	sess := mustSession(t, s1)
-	if _, err := s1.AppendMessage(sess.ID, chatfmt.Message{From: "be", To: "all", Type: chatfmt.TypeChat, Body: "first"}); err != nil {
+	if _, err := s1.AppendMessage(sess.ID, chatfmt.Message{From: "backend", To: "all", Type: chatfmt.TypeChat, Body: "first"}); err != nil {
 		t.Fatal(err)
 	}
 	token := s1.Config().AuthToken
@@ -88,7 +90,7 @@ func TestReopenReusesSessionsAndSequence(t *testing.T) {
 	if len(sessions) != 1 || sessions[0].ID != sess.ID {
 		t.Fatalf("after restart got %v, want the original session", sessions)
 	}
-	m, err := s2.AppendMessage(sess.ID, chatfmt.Message{From: "fe", To: "all", Type: chatfmt.TypeChat, Body: "second"})
+	m, err := s2.AppendMessage(sess.ID, chatfmt.Message{From: "frontend", To: "all", Type: chatfmt.TypeChat, Body: "second"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,10 +103,10 @@ func TestRolesAndContext(t *testing.T) {
 	s := newStore(t)
 	sess := mustSession(t, s)
 
-	if err := s.WriteRole(sess.ID, "be", "# BE\n## Current interfaces\nGET /users\n"); err != nil {
+	if err := s.WriteRole(sess.ID, "backend", "# BE\n## Current interfaces\nGET /users\n"); err != nil {
 		t.Fatal(err)
 	}
-	body, err := s.ReadRole(sess.ID, "be")
+	body, err := s.ReadRole(sess.ID, "backend")
 	if err != nil || !strings.Contains(body, "GET /users") {
 		t.Fatalf("role round-trip failed: %q, %v", body, err)
 	}
@@ -112,13 +114,13 @@ func TestRolesAndContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.RolesSeen["be"].LastSync.IsZero() {
+	if updated.RolesSeen["backend"].LastSync.IsZero() {
 		t.Error("writing a role file should stamp last sync time")
 	}
 	if _, err := s.ReadRole(sess.ID, "pm"); err == nil {
 		t.Error("expected an error for an unknown role")
 	}
-	if err := s.WriteContext(sess.ID, "# Feature overview\n"); err != nil {
+	if _, err := s.WriteContext(sess.ID, "# Feature overview\n", -1); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := s.ReadContext(sess.ID); got != "# Feature overview\n" {
@@ -130,14 +132,14 @@ func TestArtifacts(t *testing.T) {
 	s := newStore(t)
 	sess := mustSession(t, s)
 
-	art, err := s.PutArtifact(sess.ID, "openapi.yaml", "the API contract", "be", []byte("openapi: 3.0.0"), "")
+	art, err := s.PutArtifact(sess.ID, "openapi.yaml", "the API contract", "backend", []byte("openapi: 3.0.0"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if art.Version != 1 {
 		t.Fatalf("first upload version = %d, want 1", art.Version)
 	}
-	art, err = s.PutArtifact(sess.ID, "openapi.yaml", "the API contract v2", "be", []byte("openapi: 3.1.0"), "summary: two endpoints")
+	art, err = s.PutArtifact(sess.ID, "openapi.yaml", "the API contract v2", "backend", []byte("openapi: 3.1.0"), "summary: two endpoints")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +162,7 @@ func TestArtifacts(t *testing.T) {
 		t.Errorf("full read = %q, %v", content, err)
 	}
 
-	if _, err := s.PutArtifact(sess.ID, "openapi.yaml", "v3", "be", []byte("openapi: 3.1.1"), ""); err != nil {
+	if _, err := s.PutArtifact(sess.ID, "openapi.yaml", "v3", "backend", []byte("openapi: 3.1.1"), ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, meta, _ := s.GetArtifact(sess.ID, "openapi.yaml", true); !meta.HasSummary {
@@ -181,7 +183,7 @@ func TestArtifactNameTraversalRejected(t *testing.T) {
 	s := newStore(t)
 	sess := mustSession(t, s)
 	for _, name := range []string{"../../evil", "/etc/passwd", "..", "", "x.meta.json"} {
-		if _, err := s.PutArtifact(sess.ID, name, "", "be", []byte("x"), ""); err == nil {
+		if _, err := s.PutArtifact(sess.ID, name, "", "backend", []byte("x"), ""); err == nil {
 			// filepath.Base collapses traversal, so also assert nothing landed outside.
 			if _, statErr := os.Stat(filepath.Join(s.DataDir(), "evil")); statErr == nil {
 				t.Fatalf("artifact %q escaped the session directory", name)
@@ -193,11 +195,11 @@ func TestArtifactNameTraversalRejected(t *testing.T) {
 func TestCursors(t *testing.T) {
 	s := newStore(t)
 	sess := mustSession(t, s)
-	if err := s.SetCursor(sess.ID, "be", chatfmt.FormatID(4)); err != nil {
+	if err := s.SetCursor(sess.ID, "backend", chatfmt.FormatID(4)); err != nil {
 		t.Fatal(err)
 	}
 	cur, err := s.Cursors(sess.ID)
-	if err != nil || cur["be"] != chatfmt.FormatID(4) {
+	if err != nil || cur["backend"] != chatfmt.FormatID(4) {
 		t.Fatalf("cursors = %v, %v", cur, err)
 	}
 }
@@ -213,7 +215,7 @@ func TestCompactionFoldsOldMessages(t *testing.T) {
 
 	total := KeepAfterCompaction + 7
 	for i := 0; i < total; i++ {
-		if _, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "be", To: "all", Type: chatfmt.TypeChat, Body: "msg"}); err != nil {
+		if _, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "backend", To: "all", Type: chatfmt.TypeChat, Body: "msg"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -221,15 +223,15 @@ func TestCompactionFoldsOldMessages(t *testing.T) {
 	if err != nil || !flagged {
 		t.Fatalf("expected the session to be flagged: %v, %v", flagged, err)
 	}
-	ok, err := s.ClaimCompaction(sess.ID, "be")
+	ok, err := s.ClaimCompaction(sess.ID, "backend")
 	if err != nil || !ok {
 		t.Fatalf("first claim should succeed: %v, %v", ok, err)
 	}
-	if ok, _ := s.ClaimCompaction(sess.ID, "fe"); ok {
+	if ok, _ := s.ClaimCompaction(sess.ID, "frontend"); ok {
 		t.Error("a second claimer got the job; the lock does not hold")
 	}
 
-	folded, err := s.CommitCompaction(sess.ID, "be", chatfmt.FormatID(7))
+	folded, err := s.CommitCompaction(sess.ID, "backend", chatfmt.FormatID(7))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +248,7 @@ func TestCompactionFoldsOldMessages(t *testing.T) {
 	if live[0].ID != chatfmt.FormatID(8) {
 		t.Fatalf("oldest live message is %s, want msg-000008", live[0].ID)
 	}
-	archived, err := os.ReadFile(filepath.Join(s.sessionDir(sess.ID), "chat.archive.md"))
+	archived, err := os.ReadFile(filepath.Join(s.sessionDir(sess.ID), "chat.archive.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +256,7 @@ func TestCompactionFoldsOldMessages(t *testing.T) {
 		t.Fatalf("archive holds %d messages, want 7", len(got))
 	}
 	// New messages keep counting up: IDs are never reused after a fold.
-	m, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "be", To: "all", Type: chatfmt.TypeChat, Body: "after"})
+	m, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "backend", To: "all", Type: chatfmt.TypeChat, Body: "after"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +285,7 @@ func TestLiveCountTracksChat(t *testing.T) {
 	}
 	sess := mustSession(t, s)
 	for i := 0; i < 5; i++ {
-		if _, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "be", To: "all", Type: chatfmt.TypeChat, Body: "hi"}); err != nil {
+		if _, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "backend", To: "all", Type: chatfmt.TypeChat, Body: "hi"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -328,14 +330,14 @@ func TestCompactionArchivesOnlyWhatWasDistilled(t *testing.T) {
 
 	total := KeepAfterCompaction + 10
 	for i := 0; i < total; i++ {
-		if _, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "fe", To: "all", Type: chatfmt.TypeChat, Body: "before the pass"}); err != nil {
+		if _, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "frontend", To: "all", Type: chatfmt.TypeChat, Body: "before the pass"}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := s.MaybeFlagCompaction(sess.ID); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := s.ClaimCompaction(sess.ID, "be"); err != nil || !ok {
+	if ok, err := s.ClaimCompaction(sess.ID, "backend"); err != nil || !ok {
 		t.Fatalf("claim failed: %v, %v", ok, err)
 	}
 	// The claimer was handed messages 1..10 to distil.
@@ -349,7 +351,7 @@ func TestCompactionArchivesOnlyWhatWasDistilled(t *testing.T) {
 		}
 	}
 
-	folded, err := s.CommitCompaction(sess.ID, "be", throughID)
+	folded, err := s.CommitCompaction(sess.ID, "backend", throughID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,14 +392,14 @@ func TestCommitCompactionWithoutThroughIDArchivesNothing(t *testing.T) {
 	s.cfg.CompactThreshold = 2
 	sess := mustSession(t, s)
 	for i := 0; i < 5; i++ {
-		if _, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "be", To: "all", Type: chatfmt.TypeChat, Body: "x"}); err != nil {
+		if _, err := s.AppendMessage(sess.ID, chatfmt.Message{From: "backend", To: "all", Type: chatfmt.TypeChat, Body: "x"}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := s.MaybeFlagCompaction(sess.ID); err != nil {
 		t.Fatal(err)
 	}
-	folded, err := s.CommitCompaction(sess.ID, "be", "")
+	folded, err := s.CommitCompaction(sess.ID, "backend", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,5 +415,129 @@ func TestCommitCompactionWithoutThroughIDArchivesNothing(t *testing.T) {
 	}
 	if got.CompactionPending {
 		t.Error("the claim was not released")
+	}
+}
+
+// context.md is written by all three members independently. A write built on a
+// stale read must be refused, not silently applied over a teammate's update.
+func TestContextOptimisticConcurrency(t *testing.T) {
+	s := newStore(t)
+	sess := mustSession(t, s)
+
+	body, version, err := s.ReadContextVersioned(sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != "" || version != 0 {
+		t.Fatalf("fresh session: body=%q version=%d", body, version)
+	}
+
+	// BE reads v0 and writes.
+	v1, err := s.WriteContext(sess.ID, "# ctx\nBE was here\n", 0)
+	if err != nil || v1 != 1 {
+		t.Fatalf("first write: v%d, %v", v1, err)
+	}
+
+	// FE also read v0, and must now lose.
+	if _, err := s.WriteContext(sess.ID, "# ctx\nFE clobbers\n", 0); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("stale write got %v, want a version conflict", err)
+	}
+	got, _, _ := s.ReadContextVersioned(sess.ID)
+	if !strings.Contains(got, "BE was here") {
+		t.Errorf("the losing write was applied anyway: %q", got)
+	}
+
+	// After re-reading, FE succeeds.
+	_, current, _ := s.ReadContextVersioned(sess.ID)
+	if _, err := s.WriteContext(sess.ID, "# ctx\nBE and FE\n", current); err != nil {
+		t.Fatalf("write after re-read: %v", err)
+	}
+	got, v3, _ := s.ReadContextVersioned(sess.ID)
+	if !strings.Contains(got, "BE and FE") || v3 != 2 {
+		t.Errorf("final context %q at v%d", got, v3)
+	}
+
+	// A negative version forces the write (compaction already holds a claim).
+	if _, err := s.WriteContext(sess.ID, "# ctx\nforced\n", -1); err != nil {
+		t.Fatalf("forced write: %v", err)
+	}
+}
+
+// A person is one user across every session they take part in, so a dashboard
+// can answer "which teams am I on".
+func TestUsersAcrossSessions(t *testing.T) {
+	s := newStore(t)
+	one, err := s.CreateSession("checkout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := s.CreateSession("billing")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// User A is in both; B only in the first; C only in the second.
+	for _, tc := range []struct{ sess, user, name, role string }{
+		{one.ID, "u-a", "ana", "backend"},
+		{one.ID, "u-b", "ben", "frontend"},
+		{two.ID, "u-a", "ana", "backend"},
+		{two.ID, "u-c", "cara", "qa"},
+		{one.ID, "u-a", "ana", "qa"}, // same person, second role
+	} {
+		if err := s.TouchUser(tc.sess, tc.user, tc.name, tc.role); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := s.GetSession(one.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Users) != 2 {
+		t.Fatalf("checkout has %d users, want 2", len(got.Users))
+	}
+	ana := got.Users["u-a"]
+	if ana.Name != "ana" || len(ana.Roles) != 2 {
+		t.Errorf("ana in checkout = %+v, want both her roles recorded once each", ana)
+	}
+	if ana.LastSeen.IsZero() || ana.JoinedAt.IsZero() {
+		t.Error("user timestamps were not stamped")
+	}
+
+	// Touching again must not duplicate a role.
+	if err := s.TouchUser(one.ID, "u-a", "ana", "backend"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetSession(one.ID)
+	if len(got.Users["u-a"].Roles) != 2 {
+		t.Errorf("roles duplicated: %v", got.Users["u-a"].Roles)
+	}
+
+	// The dashboard question: which sessions is each person in?
+	sessions, err := s.ListSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	forUser := func(u string) []string {
+		var out []string
+		for _, sess := range sessions {
+			if _, ok := sess.Users[u]; ok {
+				out = append(out, sess.Name)
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	if got := forUser("u-a"); len(got) != 2 {
+		t.Errorf("ana is in %v, want both sessions", got)
+	}
+	if got := forUser("u-b"); len(got) != 1 || got[0] != "checkout" {
+		t.Errorf("ben is in %v, want only checkout", got)
+	}
+	if got := forUser("u-c"); len(got) != 1 || got[0] != "billing" {
+		t.Errorf("cara is in %v, want only billing", got)
+	}
+	if got := forUser("u-nobody"); len(got) != 0 {
+		t.Errorf("an unknown user is in %v", got)
 	}
 }

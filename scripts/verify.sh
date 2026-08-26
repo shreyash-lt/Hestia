@@ -2,8 +2,11 @@
 # The one command that tells you whether hestia works.
 #
 #   ./scripts/verify.sh                # everything that is free and offline
-#   ./scripts/verify.sh --with-claude  # also run the real-delegate tests (M5),
+#   ./scripts/verify.sh --with-claude  # also run the real-ember tests (M5),
 #                                      # which make a handful of `claude -p` calls
+#   ./scripts/verify.sh --team         # also run the full three-session test:
+#                                      # three real Claude Code sessions, one per
+#                                      # role, building a todo app together
 #
 # Nothing here touches your real ~/.hestia or ~/.claude/settings.json.
 set -uo pipefail
@@ -12,9 +15,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 WITH_CLAUDE=0
+WITH_TEAM=0
 for arg in "$@"; do
   case "$arg" in
     --with-claude) WITH_CLAUDE=1 ;;
+    --team) WITH_TEAM=1 ;;
     -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown flag: $arg" >&2; exit 2 ;;
   esac
@@ -45,10 +50,17 @@ step "reset command"    bash scripts/verify-m8.sh
 step "init command"     bash scripts/verify-m9.sh
 
 if [[ "$WITH_CLAUDE" == "1" ]]; then
-  step "M5 real delegates (uses claude)" bash scripts/verify-m5.sh
+  step "M5 real embers (uses claude)" bash scripts/verify-m5.sh
 else
-  bold "M5 real delegates"
-  printf '  skipped — run with --with-claude to exercise real delegate turns\n'
+  bold "M5 real embers"
+  printf '  skipped — run with --with-claude to exercise real ember turns\n'
+fi
+
+if [[ "$WITH_TEAM" == "1" ]]; then
+  step "TEAM three real sessions collaborating" bash scripts/verify-team.sh
+else
+  bold "TEAM three real sessions"
+  printf '  skipped — run with --team to have three real Claude Code sessions collaborate\n'
 fi
 
 bold "summary"

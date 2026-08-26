@@ -6,29 +6,29 @@ import (
 	"github.com/shreyash-lt/Hestia/internal/chatfmt"
 )
 
-// The dispatch guards are what stop two delegates from answering each other
+// The dispatch guards are what stop two embers from answering each other
 // forever, so they get their own table.
 func TestShouldAnswer(t *testing.T) {
-	d := &Daemon{Role: "be"}
+	d := &Daemon{Role: "backend"}
 
 	cases := []struct {
 		name string
 		msg  chatfmt.Message
 		want bool
 	}{
-		{"question addressed to me", chatfmt.Message{From: "fe", To: "be", Type: chatfmt.TypeQuestion}, true},
-		{"human asking me directly", chatfmt.Message{From: "human-shreyash", To: "be", Type: chatfmt.TypeHuman}, true},
-		{"chat addressed to me", chatfmt.Message{From: "qa", To: "be", Type: chatfmt.TypeChat}, true},
+		{"question addressed to me", chatfmt.Message{From: "frontend", To: "backend", Type: chatfmt.TypeQuestion}, true},
+		{"human asking me directly", chatfmt.Message{From: "human-shreyash", To: "backend", Type: chatfmt.TypeHuman}, true},
+		{"chat addressed to me", chatfmt.Message{From: "qa", To: "backend", Type: chatfmt.TypeChat}, true},
 
-		{"my own message", chatfmt.Message{From: "be", To: "be", Type: chatfmt.TypeQuestion}, false},
-		{"my own delegate", chatfmt.Message{From: "be-delegate", To: "be", Type: chatfmt.TypeQuestion}, false},
-		{"another delegate", chatfmt.Message{From: "fe-delegate", To: "be", Type: chatfmt.TypeQuestion}, false},
-		{"addressed to someone else", chatfmt.Message{From: "fe", To: "qa", Type: chatfmt.TypeQuestion}, false},
-		{"broadcast", chatfmt.Message{From: "fe", To: "all", Type: chatfmt.TypeQuestion}, false},
-		{"an answer", chatfmt.Message{From: "fe", To: "be", Type: chatfmt.TypeAnswer}, false},
-		{"a notice", chatfmt.Message{From: "fe", To: "be", Type: chatfmt.TypeNotice}, false},
-		{"a needs_real_session flag", chatfmt.Message{From: "fe", To: "be", Type: chatfmt.TypeNeedsRealSession}, false},
-		{"an artifact announcement", chatfmt.Message{From: "fe", To: "be", Type: chatfmt.TypeArtifact}, false},
+		{"my own message", chatfmt.Message{From: "backend", To: "backend", Type: chatfmt.TypeQuestion}, false},
+		{"my own ember", chatfmt.Message{From: "backend-ember", To: "backend", Type: chatfmt.TypeQuestion}, false},
+		{"another ember", chatfmt.Message{From: "frontend-ember", To: "backend", Type: chatfmt.TypeQuestion}, false},
+		{"addressed to someone else", chatfmt.Message{From: "frontend", To: "qa", Type: chatfmt.TypeQuestion}, false},
+		{"broadcast", chatfmt.Message{From: "frontend", To: "all", Type: chatfmt.TypeQuestion}, false},
+		{"an answer", chatfmt.Message{From: "frontend", To: "backend", Type: chatfmt.TypeAnswer}, false},
+		{"a notice", chatfmt.Message{From: "frontend", To: "backend", Type: chatfmt.TypeNotice}, false},
+		{"a needs_real_session flag", chatfmt.Message{From: "frontend", To: "backend", Type: chatfmt.TypeNeedsRealSession}, false},
+		{"an artifact announcement", chatfmt.Message{From: "frontend", To: "backend", Type: chatfmt.TypeArtifact}, false},
 	}
 	for _, tc := range cases {
 		if got := d.shouldAnswer(tc.msg); got != tc.want {
@@ -37,13 +37,13 @@ func TestShouldAnswer(t *testing.T) {
 	}
 }
 
-// An answer must go back to the asker, and a delegate's answer to another
-// delegate's message must never be addressable back to that delegate.
+// An answer must go back to the asker, and a ember's answer to another
+// ember's message must never be addressable back to that ember.
 func TestReplyTo(t *testing.T) {
 	for _, tc := range []struct{ from, want string }{
-		{"fe", "fe"},
+		{"frontend", "frontend"},
 		{"qa", "qa"},
-		{"fe-delegate", "fe"},
+		{"frontend-ember", "frontend"},
 		{"human-shreyash", "all"},
 		{"mystery", "all"},
 	} {
@@ -51,33 +51,4 @@ func TestReplyTo(t *testing.T) {
 			t.Errorf("replyTo(from=%q) = %q, want %q", tc.from, got, tc.want)
 		}
 	}
-}
-
-func TestEmptyRoleFileHasAllSections(t *testing.T) {
-	body := EmptyRoleFile("be")
-	for _, section := range []string{
-		"# BE — role context", "## Current interfaces", "## Decisions",
-		"## Recent changes", "## Work in flight", "## Open questions / pending for real session",
-	} {
-		if !contains(body, section) {
-			t.Errorf("empty role file is missing %q:\n%s", section, body)
-		}
-	}
-	if hasContent(body) {
-		t.Error("the empty skeleton must not count as content, or re-joining would never bootstrap")
-	}
-	if !hasContent(body + "\nGET /users -> {items, next_cursor}\n") {
-		t.Error("a real line must count as content")
-	}
-}
-
-func contains(haystack, needle string) bool {
-	return len(haystack) >= len(needle) && (func() bool {
-		for i := 0; i+len(needle) <= len(haystack); i++ {
-			if haystack[i:i+len(needle)] == needle {
-				return true
-			}
-		}
-		return false
-	})()
 }

@@ -35,10 +35,10 @@ info "the UI's data is there to render"
 SESSION=$(api POST /sessions -H 'Content-Type: application/json' -d '{"name":"checkout-feature"}' | json "['id']")
 for m in \
   '{"from":"human-shreyash","to":"all","type":"human","body":"kicking off checkout"}' \
-  '{"from":"fe","to":"be","type":"question","body":"what does GET /users return?"}' \
-  '{"from":"be-delegate","to":"fe","type":"answer","re":"msg-000002","body":"cursor paginated: {items, next_cursor}"}' \
+  '{"from":"frontend","to":"backend","type":"question","body":"what does GET /users return?"}' \
+  '{"from":"backend-ember","to":"frontend","type":"answer","re":"msg-000002","body":"cursor paginated: {items, next_cursor}"}' \
   '{"from":"qa","to":"all","type":"notice","body":"QA: regression suite added"}' \
-  '{"from":"be-delegate","to":"fe","type":"needs_real_session","re":"msg-000002","body":"I cannot see the handler source"}' ; do
+  '{"from":"backend-ember","to":"frontend","type":"needs_real_session","re":"msg-000002","body":"I cannot see the handler source"}' ; do
   api POST "/sessions/$SESSION/chat" -H 'Content-Type: application/json' -d "$m" >/dev/null
 done
 assert_eq "$(api GET "/sessions/$SESSION/chat" | count)" "5" "the seeded conversation is readable over the API"

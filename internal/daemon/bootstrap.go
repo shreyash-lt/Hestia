@@ -15,7 +15,7 @@ import (
 const bootstrapMaxChars = 120_000
 
 // EmptyRoleFile is the skeleton written when there is nothing to distil, so
-// teammates' delegates always find the expected section structure.
+// teammates' embers always find the expected section structure.
 func EmptyRoleFile(role string) string {
 	return fmt.Sprintf(`# %s — role context
 

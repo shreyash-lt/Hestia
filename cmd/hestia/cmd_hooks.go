@@ -30,6 +30,7 @@ func init() {
 func runSyncHook(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("sync-hook", flag.ContinueOnError)
 	verbose := fs.Bool("v", false, "explain what the sync did (for debugging)")
+	force := fs.Bool("force", false, "sync even if the delta looks too small to bother with")
 	if err := fs.Parse(args); err != nil {
 		return nil
 	}
@@ -37,7 +38,11 @@ func runSyncHook(ctx context.Context, args []string) error {
 	defer cancel()
 
 	start := time.Now()
-	res, err := hooks.Sync(ctx, os.Stdin)
+	syncFn := hooks.Sync
+	if *force {
+		syncFn = hooks.SyncForce
+	}
+	res, err := syncFn(ctx, os.Stdin)
 	if *verbose {
 		switch {
 		case err != nil:

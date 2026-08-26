@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/shreyash-lt/Hestia/internal/chatfmt"
@@ -21,7 +22,7 @@ func init() {
 	})
 	register(command{
 		name:    "post",
-		usage:   `post "msg" [--to fe]`,
+		usage:   `post "msg" [--to frontend]`,
 		summary: "post a message to the team chat as yourself",
 		run:     runPost,
 	})
@@ -46,6 +47,7 @@ func runSession(ctx context.Context, args []string) error {
 	}
 	fs := flag.NewFlagSet("session "+sub, flag.ContinueOnError)
 	name := fs.String("name", "", "session name")
+	mine := fs.Bool("mine", false, "only sessions this user takes part in")
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -68,11 +70,19 @@ func runSession(ctx context.Context, args []string) error {
 			return err
 		}
 		fmt.Println(sess.ID)
-		fprintf("\nsession %q created. Share this with your team:\n  hestia join %s --role be|fe|qa\n", sess.Name, sess.ID)
+		fprintf("\nsession %q created. Share this with your team:\n  hestia join %s --role backend|fe|qa\n", sess.Name, sess.ID)
 		return nil
 
 	case "list":
-		sessions, err := c.ListSessions(ctx)
+		var sessions []hub.SessionView
+		if *mine {
+			if cfg.UserID == "" {
+				return fail("this machine has no user id yet — run: hestia init")
+			}
+			sessions, err = c.MySessions(ctx, cfg.UserID)
+		} else {
+			sessions, err = c.ListSessions(ctx)
+		}
 		if err != nil {
 			return err
 		}
@@ -89,7 +99,20 @@ func runSession(ctx context.Context, args []string) error {
 			if len(s.Online) > 0 {
 				online = strings.Join(s.Online, ",")
 			}
-			fmt.Printf("%s%-20s %-26s online: %s\n", marker, s.ID, s.Name, online)
+			people := make([]string, 0, len(s.Users))
+			for _, u := range s.Users {
+				label := u.Name
+				if label == "" {
+					label = u.ID
+				}
+				if u.ID == cfg.UserID {
+					label += " (you)"
+				}
+				people = append(people, label)
+			}
+			sort.Strings(people)
+			fmt.Printf("%s%-20s %-24s online: %-12s members: %s\n",
+				marker, s.ID, s.Name, online, orDash(strings.Join(people, ", ")))
 		}
 		return nil
 	}
@@ -108,7 +131,7 @@ func runPost(ctx context.Context, args []string) error {
 	}
 	body := strings.TrimSpace(strings.Join(positional, " "))
 	if body == "" {
-		return fail(`usage: hestia post "your message" [--to fe]`)
+		return fail(`usage: hestia post "your message" [--to frontend]`)
 	}
 
 	cfg, c, err := clientFromConfig()
@@ -132,7 +155,7 @@ func runPost(ctx context.Context, args []string) error {
 	}
 	// Addressing a specific role means you want an answer from it; broadcast
 	// means you are just talking. Getting this default right is what makes
-	// `hestia post "..." --to be` actually wake the BE delegate.
+	// `hestia post "..." --to backend` actually wake the BE ember.
 	t := chatfmt.Type(*msgType)
 	if t == "" {
 		t = chatfmt.TypeChat
@@ -155,8 +178,9 @@ func runStatus(ctx context.Context, args []string) error {
 	}
 	fmt.Printf("home           %s\n", config.Home())
 	fmt.Printf("name           %s\n", cfg.DisplayName())
+	fmt.Printf("user           %s\n", orDash(cfg.UserID))
 	fmt.Printf("role           %s\n", orDash(cfg.DefaultRole))
-	fmt.Printf("delegate mode  %s\n", cfg.DelegateMode)
+	fmt.Printf("ember mode  %s\n", cfg.EmberMode)
 	fmt.Printf("hub_url        %s\n", orDash(cfg.HubURL))
 	if cfg.HubURL == "" {
 		fmt.Println("\nnot configured yet:\n  hestia config set hub_url <url>\n  hestia config set auth_token <token>")

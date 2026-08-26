@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # hestia setup — run this after unzipping. Works for the hub operator and for friends.
 #
-# Usage: ./setup.sh [--hub-url URL] [--token TOKEN] [--role be|fe|qa] [--name NAME]
+# Usage: ./setup.sh [--hub-url URL] [--token TOKEN] [--role backend|fe|qa] [--name NAME]
 #                   [--no-hooks] [--no-mcp] [--yes]
 #
 # Everything hestia writes lives under ~/.hestia (or $HESTIA_HOME) and, for the
@@ -53,7 +53,7 @@ say "  go $GOVER ok"
 if command -v claude >/dev/null 2>&1; then
   say "  claude CLI found ($(claude --version 2>/dev/null | head -1 || echo 'version unknown'))"
 else
-  warn "claude CLI not found. hestia needs Claude Code for delegate turns and hooks."
+  warn "claude CLI not found. hestia needs Claude Code for ember turns and hooks."
   warn "Install it first: https://docs.claude.com/en/docs/claude-code/overview"
 fi
 
@@ -90,21 +90,21 @@ else
   say "  no hub URL set — you can set it any time: hestia config set hub_url <url>"
 fi
 if [[ -z "$ROLE" ]]; then
-  ask "Your role [be/fe/qa]: " ROLE
+  ask "Your role [backend/frontend/qa]: " ROLE
 fi
 if [[ -n "$ROLE" ]]; then
   case "$ROLE" in
-    be|fe|qa) "$TC" config set default_role "$ROLE" ;;
-    *) warn "'$ROLE' is not one of be/fe/qa — skipping. Set it later: hestia config set default_role be" ; ROLE="" ;;
+    backend|frontend|qa) "$TC" config set default_role "$ROLE" ;;
+    *) warn "'$ROLE' is not one of backend/frontend/qa — skipping. Set it later: hestia config set default_role be" ; ROLE="" ;;
   esac
 fi
 "$TC" config set name "$NAME"
 
-# Delegates stay in the free echo mode until you opt in, so nothing you install
+# Embers stay in the free echo mode until you opt in, so nothing you install
 # today can quietly spend tokens tomorrow.
-"$TC" config get delegate_mode >/dev/null 2>&1 || true
-say "  delegate_mode is '$("$TC" config get delegate_mode)' — switch on real delegates with:"
-say "    hestia config set delegate_mode claude"
+"$TC" config get ember_mode >/dev/null 2>&1 || true
+say "  ember_mode is '$("$TC" config get ember_mode)' — switch on real embers with:"
+say "    hestia config set ember_mode claude"
 
 # ---- 4. register MCP server with Claude Code ---------------------------------
 if [[ "$INSTALL_MCP" == "1" ]] && command -v claude >/dev/null 2>&1; then
@@ -184,8 +184,8 @@ cat <<EOF
    # Its hestia MCP tools: ask_team / notify_team / share_artifact /
    # get_digest / read_artifact
 
- Turn on real delegates (uses your own Claude subscription):
-   hestia config set delegate_mode claude
+ Turn on real embers (uses your own Claude subscription):
+   hestia config set ember_mode claude
 
  Check anytime:  hestia status
 ──────────────────────────────────────────────────────────

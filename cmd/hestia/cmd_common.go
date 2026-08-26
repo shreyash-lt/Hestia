@@ -32,7 +32,7 @@ func resolveSession(cfg *config.Config, explicit string) (string, error) {
 	if cfg.ActiveSession != "" {
 		return cfg.ActiveSession, nil
 	}
-	return "", fail("no session (pass --session <id>, or join one: hestia join <session-id> --role be)")
+	return "", fail("no session (pass --session <id>, or join one: hestia join <session-id> --role backend)")
 }
 
 // resolveRole picks the role: an explicit flag, else the configured default.
@@ -42,7 +42,7 @@ func resolveRole(cfg *config.Config, explicit string) (string, error) {
 		role = cfg.DefaultRole
 	}
 	if role == "" {
-		return "", fail("no role (pass --role be|fe|qa, or: hestia config set default_role be)")
+		return "", fail("no role (pass --role backend|fe|qa, or: hestia config set default_role be)")
 	}
 	return role, nil
 }

@@ -8,16 +8,38 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/shreyash-lt/Hestia/internal/chatfmt"
+	"github.com/shreyash-lt/Hestia/internal/ctxfmt"
+)
+
+// chatFile is the append-only transcript; chatArchiveFile holds messages
+// folded away by compaction. Both are JSON Lines.
+const (
+	chatFile        = "chat.jsonl"
+	chatArchiveFile = "chat.archive.jsonl"
+	legacyChatFile  = "chat.md"
 )
 
 // ErrNotFound is returned for unknown sessions, roles and artifacts.
 var ErrNotFound = errors.New("not found")
+
+// UserInfo is one person taking part in a session. A person is identified by
+// a stable id generated on their machine, so the same human shows up as one
+// user across every session they join and across all their Claude Code
+// sessions — which is what lets a dashboard say "these are your sessions".
+type UserInfo struct {
+	ID       string    `json:"id"`
+	Name     string    `json:"name,omitempty"`
+	Roles    []string  `json:"roles,omitempty"`
+	JoinedAt time.Time `json:"joined_at"`
+	LastSeen time.Time `json:"last_seen"`
+}
 
 // RoleInfo records what the hub knows about one role in a session.
 type RoleInfo struct {
@@ -32,12 +54,26 @@ type Session struct {
 	Name      string              `json:"name"`
 	CreatedAt time.Time           `json:"created_at"`
 	RolesSeen map[string]RoleInfo `json:"roles_seen"`
+	Users     map[string]UserInfo `json:"users,omitempty"`
 	LastSeq   int                 `json:"last_seq"`
 
 	// LiveCount is how many messages are currently in chat.md (the archive
 	// excluded). Tracking it means the compaction check on every post is a
 	// comparison rather than a full re-parse of the transcript.
 	LiveCount int `json:"live_count"`
+
+	// ContextVersion increments on every write to context.md. All three
+	// members distil into that one shared file independently, so a writer
+	// sends the version it read and the hub rejects anything built on a stale
+	// copy instead of silently dropping someone's update.
+	ContextVersion int `json:"context_version"`
+
+	// ContextSeq is the last id assigned in context.jsonl.
+	ContextSeq int `json:"context_seq"`
+
+	// ContextImported records that a pre-JSONL context.md was folded in, so
+	// the import happens exactly once per session.
+	ContextImported bool `json:"context_imported,omitempty"`
 
 	// Compaction bookkeeping (DESIGN.md §8.4). The hub only ever sets the
 	// pending flag and records the claim; the folding itself is client-side.
@@ -161,14 +197,13 @@ func (s *Store) CreateSession(name string) (Session, error) {
 	if name == "" {
 		name = id
 	}
-	sess := Session{ID: id, Name: name, CreatedAt: time.Now().UTC(), RolesSeen: map[string]RoleInfo{}}
+	sess := Session{ID: id, Name: name, CreatedAt: time.Now().UTC(),
+		RolesSeen: map[string]RoleInfo{}, Users: map[string]UserInfo{}}
 	if err := s.putSessionLocked(sess); err != nil {
 		return Session{}, err
 	}
-	for _, f := range []string{"chat.md", "context.md"} {
-		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o600); err != nil {
-			return Session{}, err
-		}
+	if err := os.WriteFile(filepath.Join(dir, chatFile), nil, 0o600); err != nil {
+		return Session{}, err
 	}
 	return sess, nil
 }
@@ -276,7 +311,47 @@ func (s *Store) getSessionLocked(id string) (Session, error) {
 	if sess.RolesSeen == nil {
 		sess.RolesSeen = map[string]RoleInfo{}
 	}
+	if sess.Users == nil {
+		sess.Users = map[string]UserInfo{}
+	}
 	return sess, nil
+}
+
+// TouchUser records that a person is taking part in a session, in a role.
+func (s *Store) TouchUser(id, userID, name, role string) error {
+	if userID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	sess, err := s.getSessionLocked(id)
+	if err != nil {
+		return err
+	}
+	u, ok := sess.Users[userID]
+	if !ok {
+		u = UserInfo{ID: userID, JoinedAt: time.Now().UTC()}
+	}
+	if name != "" {
+		u.Name = name
+	}
+	if role != "" && !contains(u.Roles, role) {
+		u.Roles = append(u.Roles, role)
+		sort.Strings(u.Roles)
+	}
+	u.LastSeen = time.Now().UTC()
+	sess.Users[userID] = u
+	return s.putSessionLocked(sess)
+}
+
+func contains(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }
 
 // reconcileLiveCount fills in LiveCount for a session written before it
@@ -341,7 +416,7 @@ func (s *Store) AppendMessage(id string, m chatfmt.Message) (chatfmt.Message, er
 	sess.LiveCount++
 	m.ID = chatfmt.FormatID(sess.LastSeq)
 
-	f, err := os.OpenFile(filepath.Join(s.sessionDir(id), "chat.md"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(filepath.Join(s.sessionDir(id), chatFile), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return m, err
 	}
@@ -369,7 +444,15 @@ func (s *Store) readChatLocked(id, after string) ([]chatfmt.Message, error) {
 	if _, err := s.getSessionLocked(id); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(filepath.Join(s.sessionDir(id), "chat.md"))
+	path := filepath.Join(s.sessionDir(id), chatFile)
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		// A hub written before JSONL keeps its transcript in chat.md. Convert
+		// it once so upgrading does not lose the conversation.
+		if err := s.importLegacyChatLocked(id); err != nil {
+			return nil, err
+		}
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -386,31 +469,138 @@ func (s *Store) readChatLocked(id, after string) ([]chatfmt.Message, error) {
 
 // ------------------------------------------------------- context and roles --
 
+// importLegacyChatLocked converts a pre-JSONL chat.md into chat.jsonl. The old
+// format is parsed by the tiny reader below rather than kept alive in chatfmt:
+// this runs once per session, ever.
+func (s *Store) importLegacyChatLocked(id string) error {
+	dir := s.sessionDir(id)
+	raw, err := os.ReadFile(filepath.Join(dir, legacyChatFile))
+	if err != nil {
+		return nil // nothing to import
+	}
+	msgs := parseLegacyChat(string(raw))
+	if len(msgs) == 0 {
+		return nil
+	}
+	var buf []byte
+	w := byteWriter{&buf}
+	for _, m := range msgs {
+		if err := chatfmt.Append(w, m); err != nil {
+			return err
+		}
+	}
+	return writeFileAtomic(filepath.Join(dir, chatFile), buf)
+}
+
+var legacyHeaderRe = regexp.MustCompile(`^\[([^\]]*)\] \[([^\]]*)\] \[from:([^\]]*)\] \[to:([^\]]*)\] \[type:([^\]]*)\](?: \[re:([^\]]*)\])?\s*$`)
+
+// parseLegacyChat reads the original block format: a header line, a body, and
+// a "---" separator, with body lines that looked like the separator escaped.
+func parseLegacyChat(raw string) []chatfmt.Message {
+	var (
+		out  []chatfmt.Message
+		cur  *chatfmt.Message
+		body []string
+	)
+	flush := func() {
+		if cur == nil {
+			return
+		}
+		lines := make([]string, len(body))
+		for i, l := range body {
+			if strings.HasPrefix(l, `\`) && strings.TrimLeft(l, `\`) == "---" {
+				l = l[1:]
+			}
+			lines[i] = l
+		}
+		cur.Body = strings.TrimRight(strings.Join(lines, "\n"), "\n")
+		out = append(out, *cur)
+		cur, body = nil, nil
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		if cur != nil && line == "---" {
+			flush()
+			continue
+		}
+		if g := legacyHeaderRe.FindStringSubmatch(line); g != nil {
+			ts, err := time.Parse(time.RFC3339, g[1])
+			if err == nil {
+				flush()
+				cur = &chatfmt.Message{Time: ts, ID: g[2], From: g[3], To: g[4], Type: chatfmt.Type(g[5]), Re: g[6]}
+				continue
+			}
+		}
+		if cur != nil {
+			body = append(body, line)
+		}
+	}
+	flush()
+	return out
+}
+
 // ReadContext returns context.md, the shared feature memory.
 func (s *Store) ReadContext(id string) (string, error) { return s.readSessionFile(id, "context.md") }
 
-// WriteContext replaces context.md (compaction and distillation passes).
-func (s *Store) WriteContext(id, body string) error {
-	return s.writeSessionFile(id, "context.md", body)
+// ErrVersionConflict means context.md changed since the caller read it.
+var ErrVersionConflict = errors.New("context was modified by someone else")
+
+// ReadContextVersioned returns context.md with the version it is at.
+func (s *Store) ReadContextVersioned(id string) (string, int, error) {
+	body, err := s.readSessionFile(id, "context.md")
+	if err != nil {
+		return "", 0, err
+	}
+	sess, err := s.GetSession(id)
+	if err != nil {
+		return "", 0, err
+	}
+	return body, sess.ContextVersion, nil
 }
 
-// ReadRole returns roles/<role>.md.
+// WriteContext replaces context.md and returns the new version.
+//
+// ifVersion < 0 forces the write. Otherwise it must match the current version,
+// or ErrVersionConflict is returned so the caller can re-read, re-merge and
+// try again. The check and the write happen under one lock, so two members
+// syncing at the same instant cannot both believe they won.
+func (s *Store) WriteContext(id, body string, ifVersion int) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	sess, err := s.getSessionLocked(id)
+	if err != nil {
+		return 0, err
+	}
+	if ifVersion >= 0 && ifVersion != sess.ContextVersion {
+		return sess.ContextVersion, fmt.Errorf("%w (yours %d, current %d)", ErrVersionConflict, ifVersion, sess.ContextVersion)
+	}
+	if err := writeFileAtomic(filepath.Join(s.sessionDir(id), "context.md"), []byte(body)); err != nil {
+		return sess.ContextVersion, err
+	}
+	sess.ContextVersion++
+	return sess.ContextVersion, s.putSessionLocked(sess)
+}
+
+// ReadRole returns the rendered view of one role's context.
 func (s *Store) ReadRole(id, role string) (string, error) {
-	if !chatfmt.ValidRole(role) {
-		return "", fmt.Errorf("role %q: %w", role, ErrNotFound)
+	active, err := s.ActiveRoleContext(id, role)
+	if err != nil {
+		return "", err
 	}
-	return s.readSessionFile(id, filepath.Join("roles", role+".md"))
+	return ctxfmt.Render(active), nil
 }
 
-// WriteRole replaces roles/<role>.md and stamps the role's last sync time.
+// WriteRole replaces a role's context with one narrative entry.
+//
+// It exists for the join-time bootstrap and for anyone setting a role's
+// context by hand. Because an overview entry is a singleton, appending one
+// simply shadows the previous — no rewrite, so it cannot race with a
+// concurrent sync from another session working as the same role.
 func (s *Store) WriteRole(id, role, body string) error {
-	if !chatfmt.ValidRole(role) {
-		return fmt.Errorf("role %q: %w", role, ErrNotFound)
-	}
-	if err := s.writeSessionFile(id, filepath.Join("roles", role+".md"), body); err != nil {
-		return err
-	}
-	return s.TouchRole(id, role, "", true)
+	_, err := s.AppendRoleEntries(id, role, []ctxfmt.Entry{{
+		Kind: ctxfmt.KindOverview, Role: role, Subject: "overview", Body: body,
+	}})
+	return err
 }
 
 func (s *Store) readSessionFile(id, rel string) (string, error) {
@@ -498,7 +688,7 @@ func safeArtifactName(name string) (string, error) {
 //
 // An empty summary leaves any existing one in place: re-uploading a file
 // without re-summarising it should not silently strip the summary teammates'
-// delegates have been reading.
+// embers have been reading.
 func (s *Store) PutArtifact(id, name, description, uploadedBy string, content []byte, summary string) (Artifact, error) {
 	name, err := safeArtifactName(name)
 	if err != nil {
@@ -708,7 +898,7 @@ func (s *Store) CommitCompaction(id, by, throughID string) (int, error) {
 	}
 
 	dir := s.sessionDir(id)
-	archive, err := os.OpenFile(filepath.Join(dir, "chat.archive.md"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	archive, err := os.OpenFile(filepath.Join(dir, chatArchiveFile), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return 0, err
 	}
@@ -721,7 +911,7 @@ func (s *Store) CommitCompaction(id, by, throughID string) (int, error) {
 	if err := archive.Close(); err != nil {
 		return 0, err
 	}
-	if err := writeFileAtomic(filepath.Join(dir, "chat.md"), []byte(live.String())); err != nil {
+	if err := writeFileAtomic(filepath.Join(dir, chatFile), []byte(live.String())); err != nil {
 		return 0, err
 	}
 

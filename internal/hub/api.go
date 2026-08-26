@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/shreyash-lt/Hestia/internal/chatfmt"
+	"github.com/shreyash-lt/Hestia/internal/ctxfmt"
 )
 
 // maxArtifactBytes caps a single upload. Artifacts are contracts and schemas,
@@ -44,8 +45,13 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("POST /api/v1/sessions/{id}/chat", s.handlePostChat)
 	api.HandleFunc("GET /api/v1/sessions/{id}/context", s.handleGetContext)
 	api.HandleFunc("PUT /api/v1/sessions/{id}/context", s.handlePutContext)
+	api.HandleFunc("GET /api/v1/sessions/{id}/context/entries", s.handleGetContextEntries)
+	api.HandleFunc("POST /api/v1/sessions/{id}/context/entries", s.handlePostContextEntries)
+	api.HandleFunc("POST /api/v1/sessions/{id}/context/compact", s.handleCompactContext)
 	api.HandleFunc("GET /api/v1/sessions/{id}/roles/{role}", s.handleGetRole)
 	api.HandleFunc("PUT /api/v1/sessions/{id}/roles/{role}", s.handlePutRole)
+	api.HandleFunc("GET /api/v1/sessions/{id}/roles/{role}/entries", s.handleGetRoleEntries)
+	api.HandleFunc("POST /api/v1/sessions/{id}/roles/{role}/entries", s.handlePostRoleEntries)
 	api.HandleFunc("GET /api/v1/sessions/{id}/artifacts", s.handleListArtifacts)
 	api.HandleFunc("POST /api/v1/sessions/{id}/artifacts", s.handlePostArtifact)
 	api.HandleFunc("GET /api/v1/sessions/{id}/artifacts/{name}", s.handleGetArtifact)
@@ -53,6 +59,7 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("POST /api/v1/sessions/{id}/cursors/{member}", s.handlePostCursor)
 	api.HandleFunc("POST /api/v1/sessions/{id}/compaction/claim", s.handleClaimCompaction)
 	api.HandleFunc("POST /api/v1/sessions/{id}/compaction/commit", s.handleCommitCompaction)
+	api.HandleFunc("POST /api/v1/sessions/{id}/users", s.handleTouchUser)
 	api.HandleFunc("GET /api/v1/sessions/{id}/ws", s.handleWS)
 
 	mux.Handle("/api/v1/", s.withAuth(api))
@@ -125,6 +132,28 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSONResp(w, http.StatusOK, SessionView{Session: sess, Online: s.broker.presence(sess.ID).Roles})
+}
+
+// handleTouchUser records a person's participation in a session.
+func (s *Server) handleTouchUser(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		UserID string `json:"user_id"`
+		Name   string `json:"name"`
+		Role   string `json:"role"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if body.UserID == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("user_id is required"))
+		return
+	}
+	if err := s.store.TouchUser(r.PathValue("id"), body.UserID, body.Name, body.Role); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSONResp(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleGetChat(w http.ResponseWriter, r *http.Request) {
@@ -200,13 +229,86 @@ func (s *Server) PostMessage(sessionID string, body PostMessage) (chatfmt.Messag
 	return msg, nil
 }
 
+// handleGetContext renders what is true NOW, not the whole log. This is the
+// endpoint embers and the UI read, and the projection is what keeps it
+// small however long the team works.
 func (s *Server) handleGetContext(w http.ResponseWriter, r *http.Request) {
-	body, err := s.store.ReadContext(r.PathValue("id"))
+	id := r.PathValue("id")
+	active, err := s.store.ActiveContext(id)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	writeMarkdown(w, body)
+	sess, err := s.store.GetSession(id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	w.Header().Set("X-Hestia-Context-Version", strconv.Itoa(sess.ContextVersion))
+	writeMarkdown(w, ctxfmt.Render(active))
+}
+
+// handleGetContextEntries serves the structured memory: the active view by
+// default, the full log with ?all=true, for a UI that wants to show history.
+func (s *Server) handleGetContextEntries(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	all, err := s.store.ContextEntries(id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	entries := ctxfmt.Active(all)
+	if r.URL.Query().Get("all") == "true" {
+		entries = all
+	}
+	if entries == nil {
+		entries = []ctxfmt.Entry{}
+	}
+	writeJSONResp(w, http.StatusOK, map[string]any{
+		"entries":    entries,
+		"total":      len(all),
+		"superseded": len(all) - len(ctxfmt.Active(all)),
+	})
+}
+
+func (s *Server) handlePostContextEntries(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Entries []ctxfmt.Entry `json:"entries"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	for i, e := range body.Entries {
+		if !ctxfmt.ValidKind(e.Kind) {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("entry %d: unknown kind %q", i, e.Kind))
+			return
+		}
+		if strings.TrimSpace(e.Role) != "" && !chatfmt.ValidRole(e.Role) {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("entry %d: unknown role %q", i, e.Role))
+			return
+		}
+	}
+	id := r.PathValue("id")
+	added, err := s.store.AppendContextEntries(id, body.Entries)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if len(added) > 0 {
+		s.broker.publishJSON(id, "context", map[string]any{"session": id, "added": len(added)})
+	}
+	writeJSONResp(w, http.StatusCreated, map[string]any{"entries": added})
+}
+
+func (s *Server) handleCompactContext(w http.ResponseWriter, r *http.Request) {
+	dropped, err := s.store.CompactContext(r.PathValue("id"))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	s.logf("session %s: dropped %d superseded context entries", r.PathValue("id"), dropped)
+	writeJSONResp(w, http.StatusOK, map[string]any{"dropped": dropped})
 }
 
 func (s *Server) handlePutContext(w http.ResponseWriter, r *http.Request) {
@@ -215,12 +317,32 @@ func (s *Server) handlePutContext(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := s.store.WriteContext(r.PathValue("id"), string(body)); err != nil {
+	// No If-Match means an unconditional write (the compaction pass, which
+	// already holds the compaction claim). With If-Match it is optimistic
+	// concurrency: a write built on a stale read is rejected rather than
+	// silently overwriting a teammate's update.
+	ifVersion := -1
+	if v := r.Header.Get("If-Match"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("If-Match must be a version number"))
+			return
+		}
+		ifVersion = n
+	}
+	id := r.PathValue("id")
+	version, err := s.store.WriteContext(id, string(body), ifVersion)
+	w.Header().Set("X-Hestia-Context-Version", strconv.Itoa(version))
+	if errors.Is(err, ErrVersionConflict) {
+		writeErr(w, http.StatusConflict, err)
+		return
+	}
+	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	s.broker.publishJSON(r.PathValue("id"), "context", map[string]string{"session": r.PathValue("id")})
-	writeJSONResp(w, http.StatusOK, map[string]string{"status": "ok"})
+	s.broker.publishJSON(id, "context", map[string]any{"session": id, "version": version})
+	writeJSONResp(w, http.StatusOK, map[string]any{"status": "ok", "version": version})
 }
 
 func (s *Server) handleGetRole(w http.ResponseWriter, r *http.Request) {
@@ -245,6 +367,50 @@ func (s *Server) handlePutRole(w http.ResponseWriter, r *http.Request) {
 	}
 	s.broker.publishJSON(id, "role", map[string]string{"session": id, "role": role})
 	writeJSONResp(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleGetRoleEntries(w http.ResponseWriter, r *http.Request) {
+	all, err := s.store.RoleEntries(r.PathValue("id"), r.PathValue("role"))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	entries := ctxfmt.Active(all)
+	if r.URL.Query().Get("all") == "true" {
+		entries = all
+	}
+	if entries == nil {
+		entries = []ctxfmt.Entry{}
+	}
+	writeJSONResp(w, http.StatusOK, map[string]any{
+		"entries": entries, "total": len(all), "superseded": len(all) - len(ctxfmt.Active(all)),
+	})
+}
+
+func (s *Server) handlePostRoleEntries(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Entries []ctxfmt.Entry `json:"entries"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	for i, e := range body.Entries {
+		if !ctxfmt.ValidKind(e.Kind) {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("entry %d: unknown kind %q", i, e.Kind))
+			return
+		}
+	}
+	id, role := r.PathValue("id"), r.PathValue("role")
+	added, err := s.store.AppendRoleEntries(id, role, body.Entries)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if len(added) > 0 {
+		s.broker.publishJSON(id, "role", map[string]any{"session": id, "role": role, "added": len(added)})
+	}
+	writeJSONResp(w, http.StatusCreated, map[string]any{"entries": added})
 }
 
 func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
@@ -300,7 +466,7 @@ func (s *Server) handlePostArtifact(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
-	// Default to the distilled summary when one exists: delegates should pay
+	// Default to the distilled summary when one exists: embers should pay
 	// for the summary, not the whole file (DESIGN.md §8.5).
 	full := r.URL.Query().Get("full") == "true" || r.URL.Query().Get("full") == "1"
 	content, meta, err := s.store.GetArtifact(r.PathValue("id"), r.PathValue("name"), !full)
@@ -339,19 +505,19 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	dc := DigestContext{Handled: map[string]bool{}, ByID: make(map[string]chatfmt.Message, len(all))}
-	myDelegate := chatfmt.DelegateName(role)
+	myEmber := chatfmt.EmberName(role)
 	for _, m := range all {
 		dc.ByID[m.ID] = m
-		if m.Re != "" && m.From == myDelegate {
+		if m.Re != "" && m.From == myEmber {
 			dc.Handled[m.Re] = true
 		}
 	}
 
-	// A digest excludes the reader's own chatter — except their delegate's
+	// A digest excludes the reader's own chatter — except their ember's
 	// refusals, which are precisely what they need to act on.
 	filtered := make([]chatfmt.Message, 0, len(msgs))
 	for _, m := range msgs {
-		mine := role != "" && (m.From == role || m.From == myDelegate)
+		mine := role != "" && (m.From == role || m.From == myEmber)
 		if mine && m.Type != chatfmt.TypeNeedsRealSession {
 			continue
 		}

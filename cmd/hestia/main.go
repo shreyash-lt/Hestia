@@ -78,7 +78,7 @@ func fail(format string, args ...any) error { return fmt.Errorf(format, args...)
 // arguments, and returns the positionals.
 //
 // Go's flag package stops at the first non-flag argument, which would silently
-// drop the flag in `hestia join brave-otter-42 --role be` — the most natural
+// drop the flag in `hestia join brave-otter-42 --role backend` — the most natural
 // way to type it. Parsing in rounds keeps that form working.
 func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 	var positional []string

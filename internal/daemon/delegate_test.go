@@ -34,20 +34,20 @@ func TestArtifactLoopIsBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &Daemon{Role: "be", Runner: runner, Client: client, Log: log.New(io.Discard, "", 0)}
+	d := &Daemon{Role: "backend", Runner: runner, Client: client, Log: log.New(io.Discard, "", 0)}
 
-	reply, err := d.runWithArtifactLoop(context.Background(), distill.Vars{Role: "be"})
+	reply, err := d.runWithArtifactLoop(context.Background(), distill.Vars{Role: "backend"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runner.calls > maxDelegateRounds {
-		t.Errorf("the delegate ran %d times, hard cap is %d", runner.calls, maxDelegateRounds)
+	if runner.calls > maxEmberRounds {
+		t.Errorf("the ember ran %d times, hard cap is %d", runner.calls, maxEmberRounds)
 	}
 	if runner.calls == 0 {
-		t.Fatal("the delegate never ran at all")
+		t.Fatal("the ember never ran at all")
 	}
 	if _, ok := distill.ParseNeedsRealSession(reply); !ok {
-		t.Errorf("a delegate that never answers should end in needs_real_session, got %q", reply)
+		t.Errorf("a ember that never answers should end in needs_real_session, got %q", reply)
 	}
 }
 
@@ -64,9 +64,9 @@ func TestArtifactLoopAnswersAfterReading(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &Daemon{Role: "be", Runner: runner, Client: client, Log: log.New(io.Discard, "", 0)}
+	d := &Daemon{Role: "backend", Runner: runner, Client: client, Log: log.New(io.Discard, "", 0)}
 
-	reply, err := d.runWithArtifactLoop(context.Background(), distill.Vars{Role: "be"})
+	reply, err := d.runWithArtifactLoop(context.Background(), distill.Vars{Role: "backend"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestArtifactLoopAnswersAfterReading(t *testing.T) {
 		t.Errorf("reply = %q", reply)
 	}
 	if i != 2 {
-		t.Errorf("the delegate ran %d times, want exactly 2", i)
+		t.Errorf("the ember ran %d times, want exactly 2", i)
 	}
 }
 
@@ -84,7 +84,7 @@ func (f runnerFunc) Mode() string { return "claude" }
 
 func (f runnerFunc) Run(_ context.Context, prompt string) (string, error) { return f(prompt) }
 
-// If a delegate turn fails AND the failure notice cannot be posted, nothing
+// If a ember turn fails AND the failure notice cannot be posted, nothing
 // reached the chat — so the question is still unanswered and must be retried
 // on the next reconnect, not silently dropped for the process's lifetime.
 func TestUnansweredQuestionIsRetriableWhenTheHubIsDown(t *testing.T) {
@@ -93,14 +93,14 @@ func TestUnansweredQuestionIsRetriableWhenTheHubIsDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := &Daemon{
-		Role:     "be",
+		Role:     "backend",
 		Client:   client,
 		Runner:   runnerFunc(func(string) (string, error) { return "an answer", nil }),
 		Log:      log.New(io.Discard, "", 0),
 		queue:    make(chan chatfmt.Message, 4),
 		answered: map[string]bool{},
 	}
-	msg := chatfmt.Message{ID: chatfmt.FormatID(1), From: "fe", To: "be", Type: chatfmt.TypeQuestion, Body: "contract?"}
+	msg := chatfmt.Message{ID: chatfmt.FormatID(1), From: "frontend", To: "backend", Type: chatfmt.TypeQuestion, Body: "contract?"}
 	d.queue <- msg
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

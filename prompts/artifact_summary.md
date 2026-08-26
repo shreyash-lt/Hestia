@@ -1,4 +1,4 @@
-Summarise the artifact "{{.ArtifactName}}" for teammates' delegate agents, which
+Summarise the artifact "{{.ArtifactName}}" for teammates' ember agents, which
 will read this summary instead of the full file when answering questions.
 
 Description given by the uploader: {{.ArtifactDescription | orNone}}

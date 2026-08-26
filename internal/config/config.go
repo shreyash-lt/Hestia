@@ -6,6 +6,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -20,9 +22,16 @@ import (
 
 // Config is the member-side configuration, persisted as $HESTIA_HOME/config.json.
 type Config struct {
-	HubURL        string `json:"hub_url,omitempty"`
-	AuthToken     string `json:"auth_token,omitempty"`
-	Name          string `json:"name,omitempty"`
+	HubURL    string `json:"hub_url,omitempty"`
+	AuthToken string `json:"auth_token,omitempty"`
+	Name      string `json:"name,omitempty"`
+
+	// UserID identifies this person across every hestia session they take
+	// part in. It is generated once per hestia home — that is, once per
+	// machine for a normal install — so every Claude Code session on this
+	// machine reports the same user, and a dashboard can answer "which
+	// sessions is this person in".
+	UserID        string `json:"user_id,omitempty"`
 	DefaultRole   string `json:"default_role,omitempty"`
 	ActiveSession string `json:"active_session,omitempty"`
 
@@ -32,18 +41,18 @@ type Config struct {
 	// role file and announced to the team.
 	ProjectDir string `json:"project_dir,omitempty"`
 
-	// AI knobs (DESIGN.md §8). DelegateMode "echo" keeps every plumbing test
+	// AI knobs (DESIGN.md §8). EmberMode "echo" keeps every plumbing test
 	// free and offline; "claude" is the real thing.
 	ClaudeBin            string `json:"claude_bin,omitempty"`
-	DelegateModel        string `json:"delegate_model,omitempty"`
-	DelegateMode         string `json:"delegate_mode,omitempty"`
+	EmberModel           string `json:"ember_model,omitempty"`
+	EmberMode            string `json:"ember_mode,omitempty"`
 	BootstrapTranscripts int    `json:"bootstrap_transcripts,omitempty"`
 }
 
 // Defaults applied on load for any unset value.
 const (
 	DefaultClaudeBin            = "claude"
-	DefaultDelegateMode         = "echo"
+	DefaultEmberMode            = "echo"
 	DefaultBootstrapTranscripts = 3
 )
 
@@ -229,12 +238,27 @@ func (c *Config) applyDefaults() {
 	if c.ClaudeBin == "" {
 		c.ClaudeBin = DefaultClaudeBin
 	}
-	if c.DelegateMode == "" {
-		c.DelegateMode = DefaultDelegateMode
+	if c.EmberMode == "" {
+		c.EmberMode = DefaultEmberMode
 	}
 	if c.BootstrapTranscripts == 0 {
 		c.BootstrapTranscripts = DefaultBootstrapTranscripts
 	}
+}
+
+// EnsureUserID generates this machine's user id if it does not have one yet,
+// and reports whether it created one. Stable thereafter: teammates and the
+// dashboard identify a person by it, so it must not change between runs.
+func (c *Config) EnsureUserID() (bool, error) {
+	if c.UserID != "" {
+		return false, nil
+	}
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return false, err
+	}
+	c.UserID = "u-" + hex.EncodeToString(b)
+	return true, nil
 }
 
 // DisplayName is how this member appears to teammates: their configured name,
@@ -252,23 +276,24 @@ func (c *Config) DisplayName() string {
 
 var saveMu sync.Mutex
 
-// Save writes config.json atomically (temp file + rename), so a concurrent
-// reader never observes a half-written file.
+// Save writes config.json atomically.
+//
+// It goes through writeFileAtomic, which names its temp file uniquely. A fixed
+// "config.json.tmp" was a real bug: two hestia processes in the same home —
+// which is exactly what happens when a member runs several Claude Code
+// sessions, or joins two hestia sessions at once — would both write that one
+// path, and whichever renamed second failed with ENOENT because the first had
+// already consumed it. The in-process mutex could not help, because the
+// contenders are separate processes.
 func (c *Config) Save() error {
 	saveMu.Lock()
 	defer saveMu.Unlock()
-	if err := os.MkdirAll(Home(), 0o700); err != nil {
-		return err
-	}
+
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := Path() + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, Path())
+	return writeFileAtomic(Path(), append(b, '\n'))
 }
 
 // field describes one settable config key.
@@ -318,12 +343,12 @@ var fields = map[string]field{
 	"hub_url":               strField(func(c *Config) *string { return &c.HubURL }),
 	"auth_token":            strField(func(c *Config) *string { return &c.AuthToken }),
 	"name":                  strField(func(c *Config) *string { return &c.Name }),
-	"default_role":          enumField(func(c *Config) *string { return &c.DefaultRole }, "be", "fe", "qa"),
+	"default_role":          enumField(func(c *Config) *string { return &c.DefaultRole }, "backend", "frontend", "qa"),
 	"active_session":        strField(func(c *Config) *string { return &c.ActiveSession }),
 	"project_dir":           strField(func(c *Config) *string { return &c.ProjectDir }),
 	"claude_bin":            strField(func(c *Config) *string { return &c.ClaudeBin }),
-	"delegate_model":        strField(func(c *Config) *string { return &c.DelegateModel }),
-	"delegate_mode":         enumField(func(c *Config) *string { return &c.DelegateMode }, "echo", "claude"),
+	"ember_model":           strField(func(c *Config) *string { return &c.EmberModel }),
+	"ember_mode":            enumField(func(c *Config) *string { return &c.EmberMode }, "echo", "claude"),
 	"bootstrap_transcripts": intField(func(c *Config) *int { return &c.BootstrapTranscripts }),
 }
 

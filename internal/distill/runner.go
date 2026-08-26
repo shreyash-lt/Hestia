@@ -16,8 +16,8 @@ import (
 )
 
 // GuardEnv marks a `claude` process that hestia itself started. hestia's Stop
-// hook checks for it and exits immediately, so a delegate turn can never
-// trigger a sync, which would trigger another delegate turn, forever.
+// hook checks for it and exits immediately, so a ember turn can never
+// trigger a sync, which would trigger another ember turn, forever.
 const GuardEnv = "HESTIA_INTERNAL"
 
 // Runner executes one AI pass and returns the model's final text.
@@ -26,8 +26,8 @@ type Runner interface {
 	Mode() string
 }
 
-// EchoRunner is the free, offline delegate used by every plumbing test
-// (DESIGN.md §13, "fake delegate mode"). It never calls an API.
+// EchoRunner is the free, offline ember used by every plumbing test
+// (DESIGN.md §13, "fake ember mode"). It never calls an API.
 type EchoRunner struct{ Role string }
 
 // Mode identifies this runner in status output.
@@ -39,10 +39,10 @@ func (e EchoRunner) Run(_ context.Context, prompt string) (string, error) {
 	return fmt.Sprintf("[echo from %s] re: %s", e.Role, lastQuestion(prompt)), nil
 }
 
-// lastQuestion pulls the incoming message out of an assembled delegate prompt
+// lastQuestion pulls the incoming message out of an assembled ember prompt
 // so the echo answer quotes it back.
 //
-// This is the one place that knows the delegate template's shape: after
+// This is the one place that knows the ember template's shape: after
 // MessageMarker comes a "From: …" metadata line, then the body. A test asserts
 // the template still contains the marker, so the coupling cannot rot silently.
 func lastQuestion(prompt string) string {
@@ -75,7 +75,7 @@ type ClaudeRunner struct {
 	Timeout time.Duration // per pass
 }
 
-// DefaultTimeout bounds one AI pass. A delegate that has not answered in this
+// DefaultTimeout bounds one AI pass. A ember that has not answered in this
 // long is not going to.
 const DefaultTimeout = 3 * time.Minute
 
@@ -92,7 +92,7 @@ type claudeResult struct {
 
 // Run executes one `claude -p` pass with the prompt on stdin.
 //
-// Tools are disabled: a delegate answers from the context it was handed and
+// Tools are disabled: a ember answers from the context it was handed and
 // must never wander off into the filesystem. Hooks and project context are
 // irrelevant here, so the working directory is a temp dir.
 func (c ClaudeRunner) Run(ctx context.Context, prompt string) (string, error) {
@@ -101,7 +101,7 @@ func (c ClaudeRunner) Run(ctx context.Context, prompt string) (string, error) {
 		bin = "claude"
 	}
 	if _, err := exec.LookPath(bin); err != nil {
-		return "", fmt.Errorf("%s not found on PATH — install Claude Code, or set delegate_mode=echo", bin)
+		return "", fmt.Errorf("%s not found on PATH — install Claude Code, or set ember_mode=echo", bin)
 	}
 	timeout := c.Timeout
 	if timeout == 0 {
@@ -117,7 +117,7 @@ func (c ClaudeRunner) Run(ctx context.Context, prompt string) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Stdin = strings.NewReader(prompt)
 	cmd.Env = append(os.Environ(), GuardEnv+"=1")
-	if dir, err := os.MkdirTemp("", "hestia-delegate-"); err == nil {
+	if dir, err := os.MkdirTemp("", "hestia-ember-"); err == nil {
 		cmd.Dir = dir
 		defer os.RemoveAll(dir)
 	}

@@ -18,10 +18,10 @@ type Digest struct {
 }
 
 // DigestContext is what a digest needs from outside its own message window:
-// which questions this role's delegate has already dealt with, and the bodies
+// which questions this role's ember has already dealt with, and the bodies
 // of the messages being replied to.
 type DigestContext struct {
-	// Handled marks a question id this role's delegate has already replied to,
+	// Handled marks a question id this role's ember has already replied to,
 	// whether it answered or refused. A refusal produces its own, more useful
 	// digest line, so the question must not also be listed as unanswered.
 	Handled map[string]bool
@@ -81,22 +81,22 @@ func BuildDigest(msgs []chatfmt.Message, role string, maxLines int, dc DigestCon
 // needsThisSession reports whether a message is waiting on this member
 // personally.
 //
-// The subtle case, and the reason this exists: when a delegate cannot answer,
+// The subtle case, and the reason this exists: when a ember cannot answer,
 // it replies `needs_real_session` addressed to whoever ASKED. The person who
-// actually has to act is the one the delegate speaks for — so their own
-// delegate's refusals must land in their digest, even though the message is
+// actually has to act is the one the ember speaks for — so their own
+// ember's refusals must land in their digest, even though the message is
 // addressed to someone else.
 func needsThisSession(m chatfmt.Message, role string) bool {
 	if m.Type != chatfmt.TypeNeedsRealSession {
 		return false
 	}
-	return m.From == chatfmt.DelegateName(role) || addressed(m, role)
+	return m.From == chatfmt.EmberName(role) || addressed(m, role)
 }
 
 // pendingLine renders an item awaiting this member, quoting the original
-// question when the refusal came from their own delegate.
+// question when the refusal came from their own ember.
 func pendingLine(m chatfmt.Message, role string, dc DigestContext) string {
-	if m.From != chatfmt.DelegateName(role) {
+	if m.From != chatfmt.EmberName(role) {
 		return digestLine(m)
 	}
 	asked := "a teammate"
@@ -105,7 +105,7 @@ func pendingLine(m chatfmt.Message, role string, dc DigestContext) string {
 		asked = orig.From
 		question = oneLine(orig.Body)
 	}
-	return fmt.Sprintf("- [%s] your delegate could not answer %s: %q — %s",
+	return fmt.Sprintf("- [%s] your ember could not answer %s: %q — %s",
 		m.ID, asked, question, oneLine(m.Body))
 }
 

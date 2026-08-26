@@ -14,8 +14,8 @@ import (
 func init() {
 	register(command{
 		name:    "join",
-		usage:   "join <session-id> --role be",
-		summary: "run this member's daemon: answers teammates as your delegate",
+		usage:   "join <session-id> --role backend",
+		summary: "run this member's daemon: answers teammates as your ember",
 		run:     runJoin,
 	})
 }
@@ -32,7 +32,7 @@ func runJoin(ctx context.Context, args []string) error {
 	}
 	sessionID := first(positional)
 	if sessionID == "" {
-		return fail("usage: hestia join <session-id> --role be|fe|qa")
+		return fail("usage: hestia join <session-id> --role backend|fe|qa")
 	}
 
 	cfg, c, err := clientFromConfig()
@@ -73,7 +73,7 @@ func runJoin(ctx context.Context, args []string) error {
 		return err
 	}
 
-	runner := distill.NewRunner(cfg.DelegateMode, cfg.ClaudeBin, cfg.DelegateModel, r)
+	runner := distill.NewRunner(cfg.EmberMode, cfg.ClaudeBin, cfg.EmberModel, r)
 	d := daemon.New(c, cfg, sessionID, r, runner)
 
 	if !*noBootstrap {
@@ -87,8 +87,8 @@ func runJoin(ctx context.Context, args []string) error {
 	}
 
 	fmt.Printf("joined %s as %s (%s). Keep this running; Ctrl-C to stop.\n", sessionID, r, cfg.DisplayName())
-	if cfg.DelegateMode == "echo" {
-		fmt.Println("delegate mode is 'echo' — canned replies, no AI calls. Switch with: hestia config set delegate_mode claude")
+	if cfg.EmberMode == "echo" {
+		fmt.Println("ember mode is 'echo' — canned replies, no AI calls. Switch with: hestia config set ember_mode claude")
 	}
 	return d.Run(ctx)
 }

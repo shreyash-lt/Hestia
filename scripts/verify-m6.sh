@@ -11,11 +11,17 @@ build_binary
 start_hub
 
 SESSION=$(api POST /sessions -H 'Content-Type: application/json' -d '{"name":"checkout-feature"}' | json "['id']")
-BE_HOME=$(member_home be)
-HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" config set hub_url "$HUB_URL" >/dev/null
-HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" config set auth_token "$TOKEN" >/dev/null
-HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" config set default_role be >/dev/null
-HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" config set active_session "$SESSION" >/dev/null
+BACKEND_HOME=$(member_home backend)
+HESTIA_HOME="$BACKEND_HOME" "$HESTIA_BIN" config set hub_url "$HUB_URL" >/dev/null
+HESTIA_HOME="$BACKEND_HOME" "$HESTIA_BIN" config set auth_token "$TOKEN" >/dev/null
+HESTIA_HOME="$BACKEND_HOME" "$HESTIA_BIN" config set default_role backend >/dev/null
+HESTIA_HOME="$BACKEND_HOME" "$HESTIA_BIN" config set active_session "$SESSION" >/dev/null
+
+# Binding is the opt-in: only a Claude Code session that was explicitly bound
+# ever syncs. Bind the id our synthetic hook payload will use.
+CLAUDE_SESSION="claude-abc"
+HESTIA_HOME="$BACKEND_HOME" CLAUDE_CODE_SESSION_ID="$CLAUDE_SESSION" \
+  "$HESTIA_BIN" bind "$SESSION" --role backend --project-dir "$WORK_DIR" >/dev/null
 
 # A synthetic Claude Code transcript, in the real JSONL shape.
 TRANSCRIPT="$WORK_DIR/transcript.jsonl"
@@ -46,50 +52,59 @@ else
 fi
 
 info "the Stop hook never fails the outer session"
-echo 'not json at all' | HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" sync-hook
+echo 'not json at all' | HESTIA_HOME="$BACKEND_HOME" "$HESTIA_BIN" sync-hook
 assert_eq "$?" "0" "garbage on stdin still exits 0"
-echo "$HOOK_JSON" | HESTIA_HOME="$BE_HOME" HESTIA_INTERNAL=1 "$HESTIA_BIN" sync-hook -v 2>"$WORK_DIR/guard.log"
-assert_contains "$(cat "$WORK_DIR/guard.log")" "invoked by hestia itself" "the recursion guard stops a delegate turn from triggering a sync"
+echo "$HOOK_JSON" | HESTIA_HOME="$BACKEND_HOME" HESTIA_INTERNAL=1 "$HESTIA_BIN" sync-hook -v 2>"$WORK_DIR/guard.log"
+assert_contains "$(cat "$WORK_DIR/guard.log")" "invoked by hestia itself" "the recursion guard stops a ember turn from triggering a sync"
 
 info "echo mode does no AI work"
-OUT=$(echo "$HOOK_JSON" | HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" sync-hook -v 2>&1)
-assert_contains "$OUT" "delegate_mode is echo" "with delegate_mode=echo the sync is skipped rather than faked"
+OUT=$(echo "$HOOK_JSON" | HESTIA_HOME="$BACKEND_HOME" "$HESTIA_BIN" sync-hook -v 2>&1)
+assert_contains "$OUT" "ember_mode is echo" "with ember_mode=echo the sync is skipped rather than faked"
 
-info "a session in ANOTHER project never pollutes your role file"
-# The Stop hook fires for every Claude Code session on the machine. Work on an
-# unrelated repo must not be distilled into this member's context.
-PROJECT_DIR="$WORK_DIR/checkout-service"; mkdir -p "$PROJECT_DIR"
-OTHER_DIR="$WORK_DIR/some-other-repo";    mkdir -p "$OTHER_DIR"
-HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" config set project_dir "$PROJECT_DIR" >/dev/null
-HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" config set delegate_mode claude >/dev/null
+info "only a BOUND Claude Code session syncs"
+# The Stop hook fires for every Claude Code session on this machine. An
+# unbound one must do nothing at all.
+UNBOUND_HOOK=$(python3 -c 'import json,sys;print(json.dumps({"session_id":"some-other-session","transcript_path":sys.argv[1],"cwd":sys.argv[2],"hook_event_name":"Stop"}))' "$TRANSCRIPT" "$WORK_DIR")
+HESTIA_HOME="$BACKEND_HOME" "$HESTIA_BIN" config set ember_mode claude >/dev/null
+OUT=$(echo "$UNBOUND_HOOK" | HESTIA_HOME="$BACKEND_HOME" "$HESTIA_BIN" sync-hook -v 2>&1)
+assert_contains "$OUT" "not bound" "an unbound session is skipped"
+assert_eq "$(api GET "/sessions/$SESSION/chat" | count)" "0" "nothing was posted about an unbound session's work"
+assert_eq "$(api GET "/sessions/$SESSION/roles/backend" | wc -c | tr -d ' ')" "0" "the role file is untouched"
 
-OTHER_HOOK=$(python3 -c 'import json,sys;print(json.dumps({"session_id":"other-repo","transcript_path":sys.argv[1],"cwd":sys.argv[2],"hook_event_name":"Stop"}))' "$TRANSCRIPT" "$OTHER_DIR")
-OUT=$(echo "$OTHER_HOOK" | HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" sync-hook -v 2>&1)
-assert_contains "$OUT" "outside the joined project" "a session from another repo is skipped"
-assert_eq "$(api GET "/sessions/$SESSION/chat" | count)" "0" "nothing was posted to the team about unrelated work"
-assert_eq "$(api GET "/sessions/$SESSION/roles/be" | wc -c | tr -d ' ')" "0" "the role file is still empty"
+info "bindings are listed and are per Claude Code session"
+LIST=$(HESTIA_HOME="$BACKEND_HOME" "$HESTIA_BIN" bindings 2>&1)
+assert_contains "$LIST" "$CLAUDE_SESSION" "the bound session is listed"
+assert_contains "$LIST" "$SESSION" "with the hestia session it belongs to"
+HESTIA_HOME="$BACKEND_HOME" CLAUDE_CODE_SESSION_ID="second-session" \
+  "$HESTIA_BIN" bind "$SESSION" --role qa --project-dir "$WORK_DIR" >/dev/null
+LIST=$(HESTIA_HOME="$BACKEND_HOME" "$HESTIA_BIN" bindings 2>&1)
+assert_contains "$LIST" "second-session" "a second session can bind independently"
+assert_eq "$(echo "$LIST" | grep -c 'claude-abc\|second-session')" "2" "both bindings coexist"
+HESTIA_HOME="$BACKEND_HOME" CLAUDE_CODE_SESSION_ID="second-session" "$HESTIA_BIN" unbind >/dev/null
+assert_not_contains "$(HESTIA_HOME="$BACKEND_HOME" "$HESTIA_BIN" bindings 2>&1)" "second-session" "unbind removes only that session"
 
-# A subdirectory of the joined project is still in scope.
-SUB="$PROJECT_DIR/internal/handlers"; mkdir -p "$SUB"
-SUB_HOOK=$(python3 -c 'import json,sys;print(json.dumps({"session_id":"sub","transcript_path":sys.argv[1],"cwd":sys.argv[2],"hook_event_name":"Stop"}))' "$TRANSCRIPT" "$SUB")
-OUT=$(echo "$SUB_HOOK" | HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" sync-hook -v 2>&1)
-assert_not_contains "$OUT" "outside the joined project" "a subdirectory of the project is in scope"
+info "a bound session that wanders outside its project is still skipped"
+OTHER_DIR="$WORK_DIR/some-other-repo"; mkdir -p "$OTHER_DIR"
+STRAY=$(python3 -c 'import json,sys;print(json.dumps({"session_id":sys.argv[3],"transcript_path":sys.argv[1],"cwd":sys.argv[2],"hook_event_name":"Stop"}))' "$TRANSCRIPT" "/tmp" "$CLAUDE_SESSION")
+OUT=$(echo "$STRAY" | HESTIA_HOME="$BACKEND_HOME" "$HESTIA_BIN" sync-hook -v 2>&1)
+assert_contains "$OUT" "outside the bound project" "a bound session in another directory is skipped"
 
-HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" config set delegate_mode echo >/dev/null
-HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" config set project_dir "" >/dev/null
+HESTIA_HOME="$BACKEND_HOME" "$HESTIA_BIN" config set ember_mode echo >/dev/null
 
 info "the SessionStart digest"
 api POST "/sessions/$SESSION/chat" -H 'Content-Type: application/json' \
-  -d '{"from":"fe","to":"be","type":"needs_real_session","body":"only the real BE session can confirm the retry count"}' >/dev/null
-DIGEST=$(HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" digest --if-active --max-lines 15)
+  -d '{"from":"frontend","to":"backend","type":"needs_real_session","body":"only the real BACKEND session can confirm the retry count"}' >/dev/null
+DIGEST=$(HESTIA_HOME="$BACKEND_HOME" CLAUDE_CODE_SESSION_ID="$CLAUDE_SESSION" "$HESTIA_BIN" digest --if-active --max-lines 15)
 assert_contains "$DIGEST" "retry count" "the digest surfaces the item waiting for the real session"
 assert_contains "$DIGEST" "need YOUR session" "the digest says plainly that a human must act"
 
-SECOND=$(HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" digest --if-active --max-lines 15)
+SECOND=$(HESTIA_HOME="$BACKEND_HOME" CLAUDE_CODE_SESSION_ID="$CLAUDE_SESSION" "$HESTIA_BIN" digest --if-active --max-lines 15)
 assert_eq "${SECOND:-<empty>}" "<empty>" "a second digest prints nothing (the cursor advanced)"
 
 info "the digest is silent when hestia is not in use"
 QUIET=$(HESTIA_HOME="$EMPTY_HOME" "$HESTIA_BIN" digest --if-active --max-lines 15)
+UNBOUND_DIGEST=$(HESTIA_HOME="$BACKEND_HOME" CLAUDE_CODE_SESSION_ID="never-bound" "$HESTIA_BIN" digest --if-active --max-lines 15)
+assert_eq "${UNBOUND_DIGEST:-<empty>}" "<empty>" "an unbound session gets no digest injected"
 assert_eq "${QUIET:-<empty>}" "<empty>" "no active session: SessionStart output is empty"
 
 info "hestia never opens ~/.claude/settings.json at runtime"
@@ -105,7 +120,7 @@ if [[ -z "$HITS" ]]; then
 else
   fail "runtime code touches settings.json (only setup.sh may): $HITS"
 fi
-# And the one place that IS allowed to must still be doing it.
+# And the one place that IS allowed to must still backend doing it.
 assert_contains "$(cat "$REPO_ROOT/setup.sh")" 'SETTINGS="$HOME/.claude/settings.json"' "setup.sh remains the only writer"
 
 summary

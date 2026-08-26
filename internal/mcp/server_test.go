@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/shreyash-lt/Hestia/internal/chatfmt"
+	"github.com/shreyash-lt/Hestia/internal/config"
 	"github.com/shreyash-lt/Hestia/internal/hub"
 )
 
@@ -158,8 +159,22 @@ func (h *stubHub) start(t *testing.T) {
 
 	writeConfig(t, map[string]any{
 		"hub_url": srv.URL, "auth_token": "tok", "name": "tester",
-		"default_role": "fe", "active_session": "test-sess",
+		"default_role": "frontend", "active_session": "test-sess",
 	})
+	bindSession(t, "test-sess", "frontend")
+}
+
+// bindSession makes the calling test look like a Claude Code session that has
+// been bound to a team, which is what the tools now require.
+func bindSession(t *testing.T, session, role string) {
+	t.Helper()
+	claudeSession := "claude-session-under-test"
+	t.Setenv(config.SessionIDEnv, claudeSession)
+	if err := config.Bind(config.Binding{
+		ClaudeSession: claudeSession, Session: session, Role: role,
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (h *stubHub) posted() []chatfmt.Message {
@@ -216,7 +231,7 @@ func TestProtocol(t *testing.T) {
 	if err := json.Unmarshal(byID(t, resps, 2).Result, &list); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"ask_team", "notify_team", "get_digest", "share_artifact", "read_artifact"}
+	want := []string{"ask_team", "notify_team", "get_digest", "share_artifact", "read_artifact", "bind"}
 	if len(list.Tools) != len(want) {
 		t.Fatalf("tools/list returned %d tools, want %d", len(list.Tools), len(want))
 	}
@@ -244,17 +259,17 @@ func TestProtocol(t *testing.T) {
 func TestAskTeamAnswered(t *testing.T) {
 	const answerBody = "The /users endpoint is cursor-paginated: { items, next_cursor }."
 	h := &stubHub{
-		online: []string{"be"},
+		online: []string{"backend"},
 		answer: func(q chatfmt.Message) chatfmt.Message {
 			return chatfmt.Message{
-				From: chatfmt.DelegateName("be"), To: "fe",
+				From: chatfmt.EmberName("backend"), To: "frontend",
 				Type: chatfmt.TypeAnswer, Re: q.ID, Body: answerBody,
 			}
 		},
 	}
 	h.start(t)
 
-	res := callTool(t, "ask_team", map[string]any{"role": "be", "question": "what is the /users contract?"})
+	res := callTool(t, "ask_team", map[string]any{"role": "backend", "question": "what is the /users contract?"})
 	if res.IsError {
 		t.Fatalf("isError = true: %s", res.Content[0].Text)
 	}
@@ -268,7 +283,7 @@ func TestAskTeamAnswered(t *testing.T) {
 		t.Fatalf("hub has %d messages, want question + answer", len(msgs))
 	}
 	q := msgs[0]
-	if q.From != "fe" || q.To != "be" || q.Type != chatfmt.TypeQuestion {
+	if q.From != "frontend" || q.To != "backend" || q.Type != chatfmt.TypeQuestion {
 		t.Errorf("posted question = %+v, want from:fe to:be type:question", q)
 	}
 }
@@ -278,7 +293,7 @@ func TestAskTeamOffline(t *testing.T) {
 	h.start(t)
 
 	start := time.Now()
-	res := callTool(t, "ask_team", map[string]any{"role": "be", "question": "anyone there?"})
+	res := callTool(t, "ask_team", map[string]any{"role": "backend", "question": "anyone there?"})
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Errorf("offline ask took %s, must return immediately", elapsed)
 	}
@@ -295,11 +310,11 @@ func TestAskTeamOffline(t *testing.T) {
 }
 
 func TestAskTeamTimeout(t *testing.T) {
-	h := &stubHub{online: []string{"be"}} // online, but never answers
+	h := &stubHub{online: []string{"backend"}} // online, but never answers
 	h.start(t)
 
 	start := time.Now()
-	res := callTool(t, "ask_team", map[string]any{"role": "be", "question": "slow one", "timeout_s": 1})
+	res := callTool(t, "ask_team", map[string]any{"role": "backend", "question": "slow one", "timeout_s": 1})
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Errorf("timed-out ask took %s, want ~1s", elapsed)
 	}
@@ -313,17 +328,97 @@ func TestAskTeamTimeout(t *testing.T) {
 }
 
 func TestToolsCallUnconfigured(t *testing.T) {
-	// Joined a hub but no active session: every tool must explain, not panic.
+	// Connected to a hub, but this Claude Code session was never bound: the
+	// tools must explain how to opt in, not act on someone else's team.
 	writeConfig(t, map[string]any{"hub_url": "http://localhost:1", "auth_token": "tok"})
+	t.Setenv(config.SessionIDEnv, "an-unbound-session")
 	res := callTool(t, "get_digest", map[string]any{})
-	if !strings.Contains(res.Content[0].Text, "hestia join") {
-		t.Errorf("text = %q, want guidance to run hestia join", res.Content[0].Text)
+	if !strings.Contains(res.Content[0].Text, "not part of a hestia team") {
+		t.Errorf("text = %q, want guidance to bind this session", res.Content[0].Text)
+	}
+	if !strings.Contains(res.Content[0].Text, "bind") {
+		t.Errorf("text = %q, want it to name the bind tool", res.Content[0].Text)
 	}
 
 	// No config at all: still a clear message, still no crash.
 	t.Setenv("HESTIA_HOME", t.TempDir())
-	res = callTool(t, "ask_team", map[string]any{"role": "be", "question": "hi"})
-	if !strings.Contains(res.Content[0].Text, "hub_url") {
+	res = callTool(t, "ask_team", map[string]any{"role": "backend", "question": "hi"})
+	if !strings.Contains(res.Content[0].Text, "hub-url") && !strings.Contains(res.Content[0].Text, "hub_url") {
 		t.Errorf("text = %q, want guidance to configure the hub url", res.Content[0].Text)
+	}
+
+	// With no session id and no binding for the project either, fall through
+	// to the same actionable guidance rather than a dead end.
+	writeConfig(t, map[string]any{"hub_url": "http://localhost:1", "auth_token": "tok"})
+	t.Setenv(config.SessionIDEnv, "")
+	t.Setenv("CLAUDE_PROJECT_DIR", t.TempDir())
+	res = callTool(t, "get_digest", map[string]any{})
+	if !strings.Contains(res.Content[0].Text, "not part of a hestia team") {
+		t.Errorf("text = %q, want the binding guidance", res.Content[0].Text)
+	}
+}
+
+// If the session id is ever withdrawn, hestia falls back to the project
+// directory — which is documented for MCP servers, but is NOT unique per
+// session. With one bound session in the project it resolves; with two it must
+// refuse rather than speak for the wrong team.
+func TestProjectFallbackWhenSessionIDIsUnavailable(t *testing.T) {
+	writeConfig(t, map[string]any{"hub_url": "http://localhost:1", "auth_token": "tok"})
+	project := t.TempDir()
+	t.Setenv(config.SessionIDEnv, "")
+	t.Setenv("CLAUDE_PROJECT_DIR", project)
+
+	if err := config.Bind(config.Binding{
+		ClaudeSession: "cs-only", Session: "checkout", Role: "backend", ProjectDir: project,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res := callTool(t, "get_digest", map[string]any{})
+	if strings.Contains(res.Content[0].Text, "not part of a hestia team") {
+		t.Errorf("the sole binding in this project should have resolved: %q", res.Content[0].Text)
+	}
+
+	// A second bound session in the same project makes it ambiguous.
+	if err := config.Bind(config.Binding{
+		ClaudeSession: "cs-second", Session: "billing", Role: "frontend", ProjectDir: project,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res = callTool(t, "get_digest", map[string]any{})
+	if !strings.Contains(res.Content[0].Text, "several Claude Code sessions") {
+		t.Errorf("text = %q, want a refusal naming the ambiguity", res.Content[0].Text)
+	}
+	if res.IsError {
+		t.Error("an ambiguous binding should explain, not error")
+	}
+}
+
+// Two Claude Code sessions on one machine can be bound to different teams and
+// roles at once — the whole point of binding per session.
+func TestBindingsArePerClaudeSession(t *testing.T) {
+	writeConfig(t, map[string]any{"hub_url": "http://localhost:1", "auth_token": "tok"})
+
+	for _, b := range []config.Binding{
+		{ClaudeSession: "session-A", Session: "checkout", Role: "backend"},
+		{ClaudeSession: "session-B", Session: "billing", Role: "qa"},
+	} {
+		if err := config.Bind(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, err := config.LoadBindings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all.Bindings) != 2 {
+		t.Fatalf("got %d bindings, want 2", len(all.Bindings))
+	}
+	a, _ := all.Get("session-A")
+	b, _ := all.Get("session-B")
+	if a.Session != "checkout" || a.Role != "backend" || b.Session != "billing" || b.Role != "qa" {
+		t.Errorf("bindings crossed over: %+v / %+v", a, b)
+	}
+	if _, ok := all.Get("session-C"); ok {
+		t.Error("an unbound session resolved to a team")
 	}
 }

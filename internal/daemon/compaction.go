@@ -2,9 +2,11 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 
+	"github.com/shreyash-lt/Hestia/internal/ctxfmt"
 	"github.com/shreyash-lt/Hestia/internal/distill"
 )
 
@@ -33,7 +35,7 @@ func (d *Daemon) tryCompaction(ctx context.Context) {
 	}
 	d.Log.Printf("compacting %d messages into context.md", len(fold))
 
-	current, err := d.Client.Context(ctx, d.SessionID)
+	known, err := d.Client.ContextEntries(ctx, d.SessionID, false)
 	if err != nil {
 		return
 	}
@@ -41,33 +43,63 @@ func (d *Daemon) tryCompaction(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	prompt, err := distill.Render(distill.TemplateCompact, distill.Vars{
+	// Fold what is durable in the old messages into the shared memory as
+	// entries, so archiving them loses nothing a ember needed.
+	prompt, err := distill.Render(distill.TemplateContextEntries, distill.Vars{
+		Role:        d.Role,
+		MemberName:  d.Name,
 		SessionName: sess.Name,
-		Context:     current,
-		RecentChat:  distill.FormatChat(fold),
+		Context:     ctxfmt.Render(known),
+		Updates:     distill.FormatChat(fold),
 	})
 	if err != nil {
 		return
 	}
-	merged, err := d.Runner.Run(ctx, prompt)
+	out, err := d.Runner.Run(ctx, prompt)
 	if err != nil {
 		d.Log.Printf("compaction pass failed: %v", err)
 		return
 	}
-	if strings.TrimSpace(merged) == "" {
-		return
+	if entries := parseContextEntries(out, d.Role); len(entries) > 0 {
+		if _, err := d.Client.AppendContextEntries(ctx, d.SessionID, entries); err != nil {
+			d.Log.Printf("recording compacted context: %v", err)
+			return
+		}
 	}
-	if err := d.Client.PutContext(ctx, d.SessionID, merged); err != nil {
-		d.Log.Printf("writing compacted context: %v", err)
-		return
-	}
-	// Commit exactly what was distilled, not "whatever is old now": messages
-	// posted while the pass was running are not in the new context.md and must
-	// stay in chat.md for the next round.
+
 	folded, err := d.Client.CommitCompaction(ctx, d.SessionID, d.Role, fold[len(fold)-1].ID)
 	if err != nil {
 		d.Log.Printf("committing compaction: %v", err)
 		return
 	}
 	d.Log.Printf("compaction done: %d messages archived", folded)
+}
+
+// parseContextEntries reads the JSON-lines a context pass emits. It mirrors the
+// hook-side parser: keep what is valid, ignore prose and fences around it.
+func parseContextEntries(out, role string) []ctxfmt.Entry {
+	out = strings.TrimSpace(out)
+	if out == "" || strings.Contains(out, distill.NothingRelevant) {
+		return nil
+	}
+	var entries []ctxfmt.Entry
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(strings.Trim(strings.TrimSpace(line), "`"))
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var e ctxfmt.Entry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			continue
+		}
+		if !ctxfmt.ValidKind(e.Kind) || strings.TrimSpace(e.Subject) == "" {
+			continue
+		}
+		e.Role, e.ID = role, ""
+		entries = append(entries, e)
+		if len(entries) == 8 {
+			break
+		}
+	}
+	return entries
 }

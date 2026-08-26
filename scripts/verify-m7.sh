@@ -45,7 +45,7 @@ export GOPATH="$(go env GOPATH)" GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go
 
 info "running setup.sh against a fresh HOME"
 ( cd "$REPO_ROOT" && HOME="$FAKE_HOME" ./setup.sh \
-    --hub-url "http://127.0.0.1:9999" --token "test-token" --role be --name tester \
+    --hub-url "http://127.0.0.1:9999" --token "test-token" --role backend --name tester \
     --no-mcp --yes ) > "$WORK_DIR/setup.log" 2>&1 \
   || { cat "$WORK_DIR/setup.log"; die "setup.sh failed"; }
 
@@ -55,13 +55,13 @@ CONFIG="$FAKE_HOME/.hestia/config.json"
 assert_eq "$([[ -f "$CONFIG" ]] && echo yes || echo no)" "yes" "config.json was created"
 assert_eq "$(jq -r '.hub_url' "$CONFIG")" "http://127.0.0.1:9999" "hub_url is set"
 assert_eq "$(jq -r '.auth_token' "$CONFIG")" "test-token" "auth_token is set"
-assert_eq "$(jq -r '.default_role' "$CONFIG")" "be" "default_role is set"
+assert_eq "$(jq -r '.default_role' "$CONFIG")" "backend" "default_role is set"
 assert_eq "$(jq -r '.name' "$CONFIG")" "tester" "name is set"
 assert_contains "$(cat "$WORK_DIR/setup.log")" "hestia" "setup reports status at the end"
 
-info "delegates stay free until you opt in"
-DM=$(jq -r '.delegate_mode // "echo"' "$CONFIG")
-assert_eq "$DM" "echo" "delegate_mode is still echo after a fresh install"
+info "embers stay free until you opt in"
+DM=$(jq -r '.ember_mode // "echo"' "$CONFIG")
+assert_eq "$DM" "echo" "ember_mode is still echo after a fresh install"
 
 SETTINGS="$FAKE_HOME/.claude/settings.json"
 
@@ -88,7 +88,7 @@ assert_eq "$(find "$FAKE_HOME/.claude" -name 'settings.json.bak.*' -exec jq -c '
 
 info "re-running setup.sh is idempotent"
 ( cd "$REPO_ROOT" && HOME="$FAKE_HOME" ./setup.sh \
-    --hub-url "http://127.0.0.1:9999" --token "test-token" --role be --name tester \
+    --hub-url "http://127.0.0.1:9999" --token "test-token" --role backend --name tester \
     --no-mcp --yes ) > "$WORK_DIR/setup2.log" 2>&1 || die "second setup.sh run failed"
 
 assert_eq "$(jq '[.hooks.Stop[].hooks[] | select(.command | test("hestia sync-hook"))] | length' "$SETTINGS")" "1" "hestia's Stop hook was not duplicated"
@@ -99,14 +99,14 @@ assert_eq "$(jq '.hooks.Stop | length' "$SETTINGS")" "3" "Stop has exactly three
 info "status works on the fresh install"
 STATUS=$(HOME="$FAKE_HOME" HESTIA_HOME="$FAKE_HOME/.hestia" "$FAKE_HOME/.local/bin/hestia" status 2>&1 || true)
 assert_contains "$STATUS" "http://127.0.0.1:9999" "status reports the configured hub"
-assert_contains "$STATUS" "be" "status reports the role"
+assert_contains "$STATUS" "backend" "status reports the role"
 
 info "the shareable zip builds"
 bash "$REPO_ROOT/scripts/package.sh" "$WORK_DIR/dist" > "$WORK_DIR/package.log" 2>&1 || { cat "$WORK_DIR/package.log"; die "package.sh failed"; }
 ZIP=$(find "$WORK_DIR/dist" -name '*.zip' | head -1)
 assert_eq "$([[ -f "$ZIP" ]] && echo yes || echo no)" "yes" "a zip was produced"
 CONTENTS=$(unzip -Z1 "$ZIP")
-for needed in setup.sh README.md go.mod cmd/hestia/main.go prompts/delegate.md web/app.js scripts/verify.sh; do
+for needed in setup.sh README.md go.mod cmd/hestia/main.go prompts/ember.md web/app.js scripts/verify.sh; do
   assert_contains "$CONTENTS" "$needed" "the zip contains $needed"
 done
 assert_not_contains "$CONTENTS" "/build/" "the zip has no build output in it"

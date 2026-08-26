@@ -1,8 +1,11 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -17,7 +20,7 @@ func TestIndependentHomes(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustSet(t, be, "hub_url", "https://hub.example.com")
-	mustSet(t, be, "default_role", "be")
+	mustSet(t, be, "default_role", "backend")
 	if err := be.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +33,7 @@ func TestIndependentHomes(t *testing.T) {
 	if fe.HubURL != "" || fe.DefaultRole != "" {
 		t.Fatalf("the fe home picked up be's config: %+v", fe)
 	}
-	mustSet(t, fe, "default_role", "fe")
+	mustSet(t, fe, "default_role", "frontend")
 	if err := fe.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +43,7 @@ func TestIndependentHomes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.HubURL != "https://hub.example.com" || reloaded.DefaultRole != "be" {
+	if reloaded.HubURL != "https://hub.example.com" || reloaded.DefaultRole != "backend" {
 		t.Fatalf("be config did not round-trip: %+v", reloaded)
 	}
 	if _, err := os.Stat(filepath.Join(beHome, "config.json")); err != nil {
@@ -58,8 +61,8 @@ func TestDefaults(t *testing.T) {
 		t.Errorf("claude_bin = %q", cfg.ClaudeBin)
 	}
 	// Echo by default: a fresh install must never make a paid call by surprise.
-	if cfg.DelegateMode != "echo" {
-		t.Errorf("delegate_mode = %q, want echo", cfg.DelegateMode)
+	if cfg.EmberMode != "echo" {
+		t.Errorf("ember_mode = %q, want echo", cfg.EmberMode)
 	}
 	if cfg.BootstrapTranscripts != DefaultBootstrapTranscripts {
 		t.Errorf("bootstrap_transcripts = %d", cfg.BootstrapTranscripts)
@@ -78,8 +81,8 @@ func TestSetValidatesKeysAndValues(t *testing.T) {
 	if err := cfg.Set("default_role", "pm"); err == nil {
 		t.Error("an invalid role was accepted")
 	}
-	if err := cfg.Set("delegate_mode", "expensive"); err == nil {
-		t.Error("an invalid delegate mode was accepted")
+	if err := cfg.Set("ember_mode", "expensive"); err == nil {
+		t.Error("an invalid ember mode was accepted")
 	}
 	if err := cfg.Set("bootstrap_transcripts", "many"); err == nil {
 		t.Error("a non-integer count was accepted")
@@ -212,5 +215,101 @@ func TestInProjectFollowsSymlinks(t *testing.T) {
 	}
 	if !(&Config{ProjectDir: real}).InProject(link) {
 		t.Error("a real project dir did not match its symlinked path")
+	}
+}
+
+// A member running several Claude Code sessions has several hestia processes
+// writing one config.json. A fixed temp filename made whichever renamed second
+// fail with ENOENT, which took down `hestia join`.
+func TestConcurrentSavesDoNotCollide(t *testing.T) {
+	t.Setenv("HESTIA_HOME", t.TempDir())
+
+	const writers = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, writers)
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			cfg, err := Load()
+			if err != nil {
+				errs <- err
+				return
+			}
+			cfg.ActiveSession = fmt.Sprintf("session-%02d", i)
+			if err := cfg.Save(); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent save: %v", err)
+	}
+
+	// Whoever won, the file must be complete and parseable — never truncated
+	// and never a leftover temp.
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("config unreadable after concurrent saves: %v", err)
+	}
+	if cfg.ActiveSession == "" {
+		t.Error("config lost its contents")
+	}
+	entries, err := os.ReadDir(Home())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp") {
+			t.Errorf("left a temp file behind: %s", e.Name())
+		}
+	}
+}
+
+// The user id is generated once and then never moves: teammates and the
+// dashboard identify a person by it across runs and across sessions.
+func TestUserIDIsStable(t *testing.T) {
+	t.Setenv("HESTIA_HOME", t.TempDir())
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UserID != "" {
+		t.Fatal("a fresh config should have no user id yet")
+	}
+	created, err := cfg.EnsureUserID()
+	if err != nil || !created {
+		t.Fatalf("EnsureUserID = %v, %v", created, err)
+	}
+	first := cfg.UserID
+	if !strings.HasPrefix(first, "u-") || len(first) < 10 {
+		t.Errorf("user id %q does not look generated", first)
+	}
+	if again, _ := cfg.EnsureUserID(); again {
+		t.Error("EnsureUserID regenerated an existing id")
+	}
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.UserID != first {
+		t.Errorf("user id changed across runs: %q -> %q", first, reloaded.UserID)
+	}
+
+	// A different machine (a different home) is a different person.
+	t.Setenv("HESTIA_HOME", t.TempDir())
+	other, _ := Load()
+	if _, err := other.EnsureUserID(); err != nil {
+		t.Fatal(err)
+	}
+	if other.UserID == first {
+		t.Error("two machines generated the same user id")
 	}
 }

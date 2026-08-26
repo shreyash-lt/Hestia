@@ -4,7 +4,7 @@
 
 const API = '/api/v1';
 const LS = { token: 'hestia_token', name: 'hestia_name', session: 'hestia_last_session' };
-const ROLES = ['be', 'fe', 'qa'];
+const ROLES = ['backend', 'frontend', 'qa'];
 
 const state = {
   token: localStorage.getItem(LS.token) || '',
@@ -217,11 +217,11 @@ function renderPresence(online) {
 
 /* ------------------------------------------------------------- message -- */
 
-// Who is speaking: a role's own session, its delegate, or a human.
+// Who is speaking: a role's own session, its ember, or a human.
 function speaker(from) {
   if (from.indexOf('human-') === 0) return { actor: 'human', role: '', label: from.slice(6) || 'human', initials: (from.slice(6) || 'hu').slice(0, 2) };
-  const m = /^(be|fe|qa)(-delegate)?$/.exec(from);
-  if (m) return { actor: m[2] ? 'delegate' : 'role', role: m[1], label: m[1], initials: m[1] };
+  const m = /^(backend|frontend|qa)(-ember)?$/.exec(from);
+  if (m) return { actor: m[2] ? 'ember' : 'role', role: m[1], label: m[1], initials: m[1] };
   return { actor: 'system', role: '', label: from, initials: from.slice(0, 2) };
 }
 
@@ -256,7 +256,7 @@ function renderMessage(msg) {
     node.appendChild(el('div', { class: 'avatar', text: '·' }));
     node.appendChild(el('div', {}, [
       el('div', { class: 'notice-line', title: msg.time }, [
-        el('b', { text: who.label + (who.actor === 'delegate' ? ' delegate' : '') }),
+        el('b', { text: who.label + (who.actor === 'ember' ? ' ember' : '') }),
         el('span', { text: msg.body }),
         el('time', { text: fmtTime(msg.time) }),
       ]),
@@ -268,7 +268,7 @@ function renderMessage(msg) {
 
   const meta = el('div', { class: 'msg-meta' }, [
     el('span', { class: 'author', text: who.label }),
-    who.actor === 'delegate' ? el('span', { class: 'tag delegate', title: 'posted by the delegate on ' + who.label + "'s behalf", text: 'on behalf of ' + who.label }) : null,
+    who.actor === 'ember' ? el('span', { class: 'tag ember', title: 'posted by the ember on ' + who.label + "'s behalf", text: 'on behalf of ' + who.label }) : null,
     who.actor === 'human' ? el('span', { class: 'tag human', text: 'human' }) : null,
     msg.to && msg.to !== 'all' ? el('span', { class: 'tag to', text: '→ ' + msg.to }) : null,
     ['chat', 'human'].indexOf(msg.type) === -1 && !flagged ? el('span', { class: 'tag kind kind-' + msg.type, text: msg.type }) : null,
@@ -401,7 +401,7 @@ function refreshAttention() {
     }, [
       el('div', { class: 'attn-head' }, [
         el('b', { text: resolved ? '✓ answered' : '⚑ open' }),
-        el('span', { text: who.label + (who.actor === 'delegate' ? ' delegate' : '') }),
+        el('span', { text: who.label + (who.actor === 'ember' ? ' ember' : '') }),
         el('span', { text: fmtWhen(m.time) }),
       ]),
       el('p', { text: m.body }),
@@ -573,7 +573,7 @@ function handleEvent(event, data) {
       loadContext().catch(() => {});
       break;
     case 'compaction_pending':
-      toast('Chat is long enough to compact — a delegate will fold it soon.');
+      toast('Chat is long enough to compact — a ember will fold it soon.');
       break;
   }
 }

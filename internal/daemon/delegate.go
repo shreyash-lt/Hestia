@@ -11,25 +11,25 @@ import (
 )
 
 // maxArtifactReads bounds the READ_ARTIFACT loop (DESIGN.md §8.2): after this
-// many rounds the delegate must answer with what it has.
+// many rounds the ember must answer with what it has.
 const maxArtifactReads = 2
 
-// maxDelegateRounds is the hard ceiling on model invocations per turn,
-// including the round that tells the delegate it is out of artifact reads.
-// Without it, a delegate that stubbornly replies READ_ARTIFACT every time
+// maxEmberRounds is the hard ceiling on model invocations per turn,
+// including the round that tells the ember it is out of artifact reads.
+// Without it, a ember that stubbornly replies READ_ARTIFACT every time
 // would loop forever, burning tokens on every iteration.
-const maxDelegateRounds = maxArtifactReads + 2
+const maxEmberRounds = maxArtifactReads + 2
 
-// recentChatWindow is how many prior messages a delegate sees.
+// recentChatWindow is how many prior messages a ember sees.
 const recentChatWindow = 20
 
-// handle runs one delegate turn for an incoming message and posts the reply.
+// handle runs one ember turn for an incoming message and posts the reply.
 func (d *Daemon) handle(ctx context.Context, incoming chatfmt.Message) error {
 	if answered, err := d.alreadyAnswered(ctx, incoming.ID); err == nil && answered {
 		d.Log.Printf("%s already has an answer in chat — skipping", incoming.ID)
 		return nil
 	}
-	d.Log.Printf("delegate turn for %s (from %s)", incoming.ID, incoming.From)
+	d.Log.Printf("ember turn for %s (from %s)", incoming.ID, incoming.From)
 
 	vars, err := d.assembleVars(ctx, incoming)
 	if err != nil {
@@ -47,7 +47,7 @@ func (d *Daemon) handle(ctx context.Context, incoming chatfmt.Message) error {
 		reply = fmt.Sprintf("%s\n\n(flagged for %s's real session)", missing, d.Name)
 	}
 	_, err = d.Client.Post(ctx, d.SessionID, hub.PostMessage{
-		From: chatfmt.DelegateName(d.Role),
+		From: chatfmt.EmberName(d.Role),
 		To:   replyTo(incoming),
 		Type: msgType,
 		Re:   incoming.ID,
@@ -56,13 +56,13 @@ func (d *Daemon) handle(ctx context.Context, incoming chatfmt.Message) error {
 	return err
 }
 
-// runWithArtifactLoop invokes the delegate, honouring at most maxArtifactReads
+// runWithArtifactLoop invokes the ember, honouring at most maxArtifactReads
 // READ_ARTIFACT requests before forcing an answer.
 func (d *Daemon) runWithArtifactLoop(ctx context.Context, vars distill.Vars) (string, error) {
 	reads := 0
-	for round := 0; round < maxDelegateRounds; round++ {
+	for round := 0; round < maxEmberRounds; round++ {
 		vars.MaxArtifactReads = maxArtifactReads - reads
-		prompt, err := distill.Render(distill.TemplateDelegate, vars)
+		prompt, err := distill.Render(distill.TemplateEmber, vars)
 		if err != nil {
 			return "", err
 		}
@@ -75,14 +75,14 @@ func (d *Daemon) runWithArtifactLoop(ctx context.Context, vars distill.Vars) (st
 			return reply, nil
 		}
 		if reads >= maxArtifactReads {
-			// Out of reads: hand the delegate one final round to answer with
+			// Out of reads: hand the ember one final round to answer with
 			// what it already has.
 			vars.ArtifactName = name
 			vars.ArtifactContent = "(no more artifact reads are available — answer from what you already have, or reply NEEDS_REAL_SESSION)"
 			continue
 		}
 		reads++
-		d.Log.Printf("delegate asked to read artifact %q (read %d of %d)", name, reads, maxArtifactReads)
+		d.Log.Printf("ember asked to read artifact %q (read %d of %d)", name, reads, maxArtifactReads)
 		vars.ArtifactName = name
 		if content, err := d.Client.Artifact(ctx, d.SessionID, name, false); err != nil {
 			vars.ArtifactContent = fmt.Sprintf("(artifact %q could not be read: %v)", name, err)
@@ -90,15 +90,15 @@ func (d *Daemon) runWithArtifactLoop(ctx context.Context, vars distill.Vars) (st
 			vars.ArtifactContent = truncate(string(content), maxArtifactChars)
 		}
 	}
-	// The delegate never stopped asking for artifacts. Say so plainly rather
+	// The ember never stopped asking for artifacts. Say so plainly rather
 	// than looping: this is exactly what needs_real_session is for.
-	return distill.NeedsRealSessionPrefix + " the delegate kept asking to read artifacts instead of answering", nil
+	return distill.NeedsRealSessionPrefix + " the ember kept asking to read artifacts instead of answering", nil
 }
 
 // maxArtifactChars bounds how much of an artifact goes into one prompt.
 const maxArtifactChars = 60000
 
-// assembleVars gathers the delegate's entire world: shared context, its own
+// assembleVars gathers the ember's entire world: shared context, its own
 // role file, the artifact index, recent chat and the incoming message
 // (DESIGN.md §8.2, in that order).
 func (d *Daemon) assembleVars(ctx context.Context, incoming chatfmt.Message) (distill.Vars, error) {
@@ -140,7 +140,7 @@ func (d *Daemon) assembleVars(ctx context.Context, incoming chatfmt.Message) (di
 	return v, nil
 }
 
-// alreadyAnswered checks whether this role's delegate has already replied to a
+// alreadyAnswered checks whether this role's ember has already replied to a
 // message — the guard for restarts, reconnect replays, and the case where the
 // same role is joined from two machines.
 func (d *Daemon) alreadyAnswered(ctx context.Context, msgID string) (bool, error) {
@@ -148,7 +148,7 @@ func (d *Daemon) alreadyAnswered(ctx context.Context, msgID string) (bool, error
 	if err != nil {
 		return false, err
 	}
-	me := chatfmt.DelegateName(d.Role)
+	me := chatfmt.EmberName(d.Role)
 	for _, m := range msgs {
 		if m.Re == msgID && m.From == me {
 			return true, nil
@@ -158,7 +158,7 @@ func (d *Daemon) alreadyAnswered(ctx context.Context, msgID string) (bool, error
 }
 
 // formatArtifactIndex lists names and descriptions only — never content. The
-// delegate must ask for a body with READ_ARTIFACT.
+// ember must ask for a body with READ_ARTIFACT.
 func formatArtifactIndex(arts []hub.Artifact) string {
 	if len(arts) == 0 {
 		return ""
