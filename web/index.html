@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>hestia</title>
+<link rel="stylesheet" href="/styles.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>&#128293;</text></svg>">
+</head>
+<body>
+
+<!-- ---------------------------------------------------------- token gate -->
+<section id="gate" class="gate" hidden>
+  <form id="gateForm" class="gate-card">
+    <h1 class="gate-brand"><span class="flame" aria-hidden="true"></span> hestia</h1>
+    <p class="gate-sub">The hub printed an auth token in its terminal on startup. Paste it here.</p>
+    <label for="gateToken">Auth token</label>
+    <input id="gateToken" type="password" autocomplete="off" spellcheck="false" placeholder="hestia auth token" required>
+    <label for="gateName">Your name <span class="dim">(shown on your messages)</span></label>
+    <input id="gateName" type="text" autocomplete="off" spellcheck="false" placeholder="guest">
+    <p id="gateError" class="gate-error" hidden></p>
+    <button type="submit" class="btn primary">Enter the room</button>
+  </form>
+</section>
+
+<!-- ----------------------------------------------------------------- app -->
+<div id="app" class="app" hidden>
+
+  <header class="topbar">
+    <div class="brand"><span class="flame" aria-hidden="true"></span><span class="wordmark">hestia</span></div>
+
+    <div class="session-pick">
+      <select id="sessionSelect" aria-label="Session"></select>
+      <button id="newSessionBtn" class="btn icon" title="New session" aria-label="New session">+</button>
+    </div>
+
+    <div id="presence" class="presence" aria-label="Roles online"></div>
+
+    <button id="attnBtn" class="attn-pill" hidden aria-label="Items needing a real session">
+      <span id="attnPillN"></span><span id="attnPillWords" class="attn-words"></span>
+    </button>
+
+    <div class="spacer"></div>
+
+    <span id="conn" class="conn" title="Hub connection"><i></i><span id="connText">offline</span></span>
+    <button id="panelsBtn" class="btn ghost only-narrow">Panels</button>
+    <button id="settingsBtn" class="btn ghost" title="Name and token">
+      <span id="whoami" class="whoami"></span>
+    </button>
+  </header>
+
+  <main class="layout">
+    <section class="chat" aria-label="Chat">
+      <div id="messages" class="messages" tabindex="0"></div>
+      <button id="jump" class="jump" hidden>Jump to latest</button>
+
+      <form id="composer" class="composer">
+        <div class="composer-head">
+          <label for="toSelect" class="dim">to</label>
+          <select id="toSelect">
+            <option value="all">everyone</option>
+            <option value="be">be</option>
+            <option value="fe">fe</option>
+            <option value="qa">qa</option>
+          </select>
+          <span id="replyChip" class="reply-chip" hidden>
+            <span id="replyChipLabel"></span>
+            <button type="button" id="replyClear" aria-label="Cancel reply">&times;</button>
+          </span>
+          <span class="spacer"></span>
+          <span class="dim hint">Enter sends &middot; Shift+Enter newline</span>
+        </div>
+        <div class="composer-row">
+          <textarea id="composerText" rows="1" placeholder="Say something to the room&hellip;" spellcheck="true"></textarea>
+          <button type="submit" class="btn primary send">Send</button>
+        </div>
+      </form>
+    </section>
+
+    <aside id="sidebar" class="sidebar">
+      <nav class="tabs" role="tablist">
+        <button class="tab" data-tab="attn" role="tab">Attention <span id="attnCount" class="count" hidden></span></button>
+        <button class="tab" data-tab="artifacts" role="tab">Artifacts</button>
+        <button class="tab is-active" data-tab="context" role="tab">Context</button>
+      </nav>
+
+      <div class="panel" data-panel="attn" hidden>
+        <p class="panel-note">Questions a delegate could not answer. They need a real session &mdash; reply in chat to clear one.</p>
+        <div id="attnList" class="attn-list"></div>
+      </div>
+
+      <div class="panel" data-panel="artifacts" hidden>
+        <form id="uploadForm" class="upload">
+          <input type="file" id="uploadFile" required>
+          <input type="text" id="uploadName" placeholder="name (defaults to the filename)" autocomplete="off">
+          <input type="text" id="uploadDesc" placeholder="description" autocomplete="off">
+          <button type="submit" class="btn primary">Upload</button>
+        </form>
+        <div id="artifactList" class="artifact-list"></div>
+      </div>
+
+      <div class="panel" data-panel="context" hidden>
+        <div id="contextDocs" class="docs"></div>
+      </div>
+    </aside>
+  </main>
+</div>
+
+<!-- ------------------------------------------------------------- dialogs -->
+<dialog id="settings" class="dialog">
+  <form method="dialog" id="settingsForm">
+    <h2>Your identity</h2>
+    <label for="setName">Display name</label>
+    <input id="setName" type="text" autocomplete="off" spellcheck="false" placeholder="guest">
+    <label for="setToken">Auth token</label>
+    <input id="setToken" type="password" autocomplete="off" spellcheck="false">
+    <div class="dialog-actions">
+      <button type="button" id="forgetBtn" class="btn danger">Forget token</button>
+      <span class="spacer"></span>
+      <button type="button" id="cancelSettings" class="btn ghost">Cancel</button>
+      <button type="submit" class="btn primary" value="save">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

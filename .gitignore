@@ -1,0 +1,6 @@
+# Build output. The leading slash matters: a bare "hestia" would also match the
+# cmd/hestia/ source directory and quietly exclude the whole main package.
+/hestia
+/build/
+/dist/
+.DS_Store
