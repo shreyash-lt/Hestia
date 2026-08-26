@@ -55,6 +55,29 @@ info "echo mode does no AI work"
 OUT=$(echo "$HOOK_JSON" | HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" sync-hook -v 2>&1)
 assert_contains "$OUT" "delegate_mode is echo" "with delegate_mode=echo the sync is skipped rather than faked"
 
+info "a session in ANOTHER project never pollutes your role file"
+# The Stop hook fires for every Claude Code session on the machine. Work on an
+# unrelated repo must not be distilled into this member's context.
+PROJECT_DIR="$WORK_DIR/checkout-service"; mkdir -p "$PROJECT_DIR"
+OTHER_DIR="$WORK_DIR/some-other-repo";    mkdir -p "$OTHER_DIR"
+HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" config set project_dir "$PROJECT_DIR" >/dev/null
+HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" config set delegate_mode claude >/dev/null
+
+OTHER_HOOK=$(python3 -c 'import json,sys;print(json.dumps({"session_id":"other-repo","transcript_path":sys.argv[1],"cwd":sys.argv[2],"hook_event_name":"Stop"}))' "$TRANSCRIPT" "$OTHER_DIR")
+OUT=$(echo "$OTHER_HOOK" | HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" sync-hook -v 2>&1)
+assert_contains "$OUT" "outside the joined project" "a session from another repo is skipped"
+assert_eq "$(api GET "/sessions/$SESSION/chat" | count)" "0" "nothing was posted to the team about unrelated work"
+assert_eq "$(api GET "/sessions/$SESSION/roles/be" | wc -c | tr -d ' ')" "0" "the role file is still empty"
+
+# A subdirectory of the joined project is still in scope.
+SUB="$PROJECT_DIR/internal/handlers"; mkdir -p "$SUB"
+SUB_HOOK=$(python3 -c 'import json,sys;print(json.dumps({"session_id":"sub","transcript_path":sys.argv[1],"cwd":sys.argv[2],"hook_event_name":"Stop"}))' "$TRANSCRIPT" "$SUB")
+OUT=$(echo "$SUB_HOOK" | HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" sync-hook -v 2>&1)
+assert_not_contains "$OUT" "outside the joined project" "a subdirectory of the project is in scope"
+
+HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" config set delegate_mode echo >/dev/null
+HESTIA_HOME="$BE_HOME" "$HESTIA_BIN" config set project_dir "" >/dev/null
+
 info "the SessionStart digest"
 api POST "/sessions/$SESSION/chat" -H 'Content-Type: application/json' \
   -d '{"from":"fe","to":"be","type":"needs_real_session","body":"only the real BE session can confirm the retry count"}' >/dev/null

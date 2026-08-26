@@ -253,6 +253,7 @@ hestia sync-hook                     # Stop hook (Claude Code launches this)
 | `name` | `$USER` | Your display name in chat. |
 | `default_role` | – | `be`, `fe` or `qa`. |
 | `active_session` | set by `join` | Which session the tools and hooks act on. |
+| `project_dir` | set by `join` | Scopes the hooks to one codebase, so a Claude Code session about another repo is never distilled into your role file. |
 | `delegate_mode` | `echo` | `echo` = canned replies, no AI. `claude` = real delegate turns. |
 | `delegate_model` | CLI default | e.g. `sonnet`, to make delegate turns cheaper and faster. |
 | `claude_bin` | `claude` | Path to the Claude Code CLI. |
@@ -279,6 +280,13 @@ hestia is standalone and stays out of the way (DESIGN.md §14):
   locks them; its own high-water marks live in `~/.hestia/state/`.
 - The Stop hook exits in a few milliseconds when no hestia session is active,
   and is registered `async` so it never delays your session.
+- **Hooks are scoped to the project you joined from.** They fire for every
+  Claude Code session on your machine, so `hestia join` records the working
+  directory as `project_dir`. Work in any other repo is skipped: it is never
+  distilled into your role file and the team is never told about it. The
+  SessionStart digest stays quiet outside that project too, rather than
+  injecting team chatter into unrelated work. `hestia digest` run by hand
+  still works anywhere.
 - A delegate turn spawns `claude -p` with `HESTIA_INTERNAL=1`; the Stop hook
   sees that and exits immediately, so a delegate turn can never trigger a sync
   that triggers another delegate turn.

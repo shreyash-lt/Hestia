@@ -26,6 +26,12 @@ type Config struct {
 	DefaultRole   string `json:"default_role,omitempty"`
 	ActiveSession string `json:"active_session,omitempty"`
 
+	// ProjectDir scopes the Claude Code hooks to one codebase. The Stop hook
+	// runs after every turn of every session on this machine, so without this
+	// a session about an unrelated repo would be distilled into this member's
+	// role file and announced to the team.
+	ProjectDir string `json:"project_dir,omitempty"`
+
 	// AI knobs (DESIGN.md §8). DelegateMode "echo" keeps every plumbing test
 	// free and offline; "claude" is the real thing.
 	ClaudeBin            string `json:"claude_bin,omitempty"`
@@ -127,6 +133,59 @@ func ParseConnectURL(raw string) (hubURL, token string, err error) {
 	// a pasted link often carries a session deep-link path (/brave-otter-42)
 	// that would otherwise end up baked into every request.
 	return u.Scheme + "://" + u.Host, token, nil
+}
+
+// InProject reports whether a working directory belongs to the project this
+// member joined from — the directory itself or anything beneath it.
+//
+// An unset ProjectDir means "not scoped": every directory matches, which keeps
+// a config written before this existed behaving as it did before.
+//
+// Paths are resolved through symlinks on both sides before comparing, because
+// /tmp is a symlink to /private/tmp on macOS and a plain string compare would
+// reject a directory that is genuinely inside the project.
+func (c *Config) InProject(cwd string) bool {
+	if c.ProjectDir == "" {
+		return true
+	}
+	if cwd == "" {
+		return false
+	}
+	project, cwd := resolvePath(c.ProjectDir), resolvePath(cwd)
+	if project == cwd {
+		return true
+	}
+	rel, err := filepath.Rel(project, cwd)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// resolvePath makes a path absolute and symlink-free.
+//
+// It resolves the longest ancestor that actually exists and re-appends the
+// rest, because resolving only when the whole path exists gives two paths that
+// cannot be compared: on macOS an existing project dir resolves to
+// /private/var/... while a missing subdirectory of it stays /var/..., and the
+// subdirectory would then look like it belongs to a different project.
+func resolvePath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	cur, rest := abs, ""
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs // nothing along the path exists
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
 }
 
 // ClearState removes the local bookkeeping this machine keeps about sessions
@@ -261,6 +320,7 @@ var fields = map[string]field{
 	"name":                  strField(func(c *Config) *string { return &c.Name }),
 	"default_role":          enumField(func(c *Config) *string { return &c.DefaultRole }, "be", "fe", "qa"),
 	"active_session":        strField(func(c *Config) *string { return &c.ActiveSession }),
+	"project_dir":           strField(func(c *Config) *string { return &c.ProjectDir }),
 	"claude_bin":            strField(func(c *Config) *string { return &c.ClaudeBin }),
 	"delegate_model":        strField(func(c *Config) *string { return &c.DelegateModel }),
 	"delegate_mode":         enumField(func(c *Config) *string { return &c.DelegateMode }, "echo", "claude"),

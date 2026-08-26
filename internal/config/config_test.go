@@ -153,3 +153,64 @@ func TestParseConnectURL(t *testing.T) {
 		}
 	}
 }
+
+// The Stop hook fires for every Claude Code session on the machine. Only work
+// in the joined project may reach the team's role file.
+func TestInProject(t *testing.T) {
+	t.Setenv("HESTIA_HOME", t.TempDir())
+	root := t.TempDir()
+	project := filepath.Join(root, "checkout-service")
+	other := filepath.Join(root, "some-other-repo")
+	nested := filepath.Join(project, "internal", "handlers")
+	for _, d := range []string{project, other, nested} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := &Config{ProjectDir: project}
+	for _, tc := range []struct {
+		name, cwd string
+		want      bool
+	}{
+		{"the project itself", project, true},
+		{"a subdirectory of it", nested, true},
+		{"an unrelated repo", other, false},
+		{"the parent of the project", root, false},
+		{"a sibling with a shared prefix", project + "-v2", false},
+		{"empty cwd", "", false},
+	} {
+		if got := cfg.InProject(tc.cwd); got != tc.want {
+			t.Errorf("%s: InProject(%q) = %v, want %v", tc.name, tc.cwd, got, tc.want)
+		}
+	}
+
+	// A subdirectory that does not exist on disk must still be recognised as
+	// inside the project: half-resolved paths do not compare.
+	if !cfg.InProject(filepath.Join(project, "not", "created", "yet")) {
+		t.Error("a non-existent subdirectory of the project was treated as outside it")
+	}
+
+	// An unset ProjectDir must not silently disable syncing for configs
+	// written before scoping existed.
+	unscoped := &Config{}
+	if !unscoped.InProject(other) {
+		t.Error("an unset project_dir should match everything")
+	}
+}
+
+// /tmp is a symlink to /private/tmp on macOS, so a plain string compare would
+// wrongly reject a directory that really is inside the project.
+func TestInProjectFollowsSymlinks(t *testing.T) {
+	real := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link-to-project")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if !(&Config{ProjectDir: link}).InProject(real) {
+		t.Error("a symlinked project dir did not match its real path")
+	}
+	if !(&Config{ProjectDir: real}).InProject(link) {
+		t.Error("a real project dir did not match its symlinked path")
+	}
+}

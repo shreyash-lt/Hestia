@@ -3,6 +3,7 @@ package hooks
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/shreyash-lt/Hestia/internal/config"
@@ -29,6 +30,17 @@ func Digest(ctx context.Context, ifActive bool, maxLines int, advance bool) (str
 			return "", nil // the common case: hestia is not in use here
 		}
 		return "", fmt.Errorf("no active session (hestia join <session-id> --role be)")
+	}
+
+	// As a SessionStart hook this runs in every project. Injecting the team's
+	// chatter into a session about an unrelated repo is exactly the context
+	// contamination hestia exists to prevent, so stay quiet there. Running
+	// `hestia digest` by hand still works from anywhere.
+	if ifActive {
+		cwd, err := os.Getwd()
+		if err != nil || !cfg.InProject(cwd) {
+			return "", nil
+		}
 	}
 
 	client, err := hubclient.New(cfg)

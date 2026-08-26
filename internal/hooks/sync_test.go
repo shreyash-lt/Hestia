@@ -290,3 +290,63 @@ func TestHeadline(t *testing.T) {
 		t.Errorf("headline is %d chars; it must stay chat-sized", len(got))
 	}
 }
+
+// The scenario that matters in daily use: you are mid-feature with hestia
+// joined for one repo, and you open a Claude Code session on something else
+// entirely. That work must not be distilled into your role file, and the team
+// must not be told about it.
+func TestSyncIgnoresSessionsFromAnotherProject(t *testing.T) {
+	f := newSyncFixture(t)
+	f.cfg.ProjectDir = t.TempDir() // the repo we joined from
+
+	elsewhere := t.TempDir() // an unrelated repo, same machine
+	input := f.input()
+	input.CWD = elsewhere
+
+	// No replies queued: if the sync tried to distil, the runner would error.
+	runner := &fakeRunner{}
+	res, err := f.syncer(runner).Run(context.Background(), input)
+	if err != nil {
+		t.Fatalf("the hook must never fail the outer session: %v", err)
+	}
+	if !strings.Contains(res.Skipped, "outside the joined project") {
+		t.Errorf("skipped with %q, want the project guard", res.Skipped)
+	}
+	if len(runner.prompts) != 0 {
+		t.Errorf("%d model call(s) made for unrelated work", len(runner.prompts))
+	}
+
+	body, err := f.client.Role(context.Background(), f.session.ID, "be")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(body) != "" {
+		t.Errorf("the role file was polluted by another project:\n%s", body)
+	}
+	msgs, err := f.client.Chat(context.Background(), f.session.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 0 {
+		t.Errorf("the team was told about unrelated work: %+v", msgs)
+	}
+
+	// And the same delta from inside the project DOES sync — proving the guard
+	// is scoping, not just switching syncing off.
+	inside := filepath.Join(f.cfg.ProjectDir, "internal", "handlers")
+	if err := os.MkdirAll(inside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	input.CWD = inside
+	ok := &fakeRunner{replies: []string{"- `/users` is now cursor paginated", "# BE — role context\n## Current interfaces\ncursor\n"}}
+	res, err = f.syncer(ok).Run(context.Background(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Skipped != "" {
+		t.Fatalf("work inside the project was skipped: %s", res.Skipped)
+	}
+	if !res.Notified {
+		t.Error("work inside the project should reach the team")
+	}
+}

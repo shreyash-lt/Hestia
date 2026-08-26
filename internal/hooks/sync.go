@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -93,6 +94,19 @@ type Syncer struct {
 func (s *Syncer) Run(ctx context.Context, input HookInput) (SyncResult, error) {
 	if input.TranscriptPath == "" {
 		return SyncResult{Skipped: "no transcript path in hook input"}, nil
+	}
+
+	// This hook fires for EVERY Claude Code session on the machine, in every
+	// directory. Work in an unrelated repo must never be distilled into this
+	// member's role file, or the team gets told about a feature they have
+	// nothing to do with. The check lives here rather than in Sync so that no
+	// entry point can bypass it.
+	cwd := input.CWD
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	if !s.Config.InProject(cwd) {
+		return SyncResult{Skipped: "session is outside the joined project (" + s.Config.ProjectDir + ")"}, nil
 	}
 
 	// Guard 3 — the cheap heuristic, before any model call: has enough

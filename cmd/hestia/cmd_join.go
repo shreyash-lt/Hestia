@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/shreyash-lt/Hestia/internal/daemon"
 	"github.com/shreyash-lt/Hestia/internal/distill"
@@ -56,6 +57,18 @@ func runJoin(ctx context.Context, args []string) error {
 	// act on the same one without repeating flags.
 	cfg.ActiveSession = sessionID
 	cfg.DefaultRole = r
+
+	// Scope the Claude Code hooks to this codebase. Without it the Stop hook
+	// would distil work from every other project on this machine into this
+	// member's role file.
+	projectDir := *cwd
+	if projectDir == "" {
+		projectDir, _ = os.Getwd()
+	}
+	if abs, err := filepath.Abs(projectDir); err == nil {
+		projectDir = abs
+	}
+	cfg.ProjectDir = projectDir
 	if err := cfg.Save(); err != nil {
 		return err
 	}
